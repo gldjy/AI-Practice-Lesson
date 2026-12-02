@@ -236,7 +236,7 @@
   <p class="hint" id="notice" hidden></p>
 </div>
 
-<div class="tip">WASD 平移 · 上下键升降 · 拖动旋转 · 滚轮缩放 · 右键平移</div>
+<div class="tip">WASD/左摇杆 平移 · 上下键/右摇杆 升降 · 扳机夹取 · 拖动旋转 · 滚轮缩放 · 右键平移</div>
 <div id="error" hidden></div>
 
 <script>
@@ -288,7 +288,7 @@
 
   // Keep in sync with arm_params.py.
   var JOINTS = [
-    { id: 1, name: "夹爪", min: 500, max: 665, initial: 500, hint: "增大夹紧，640 适合夹方块" },
+    { id: 1, name: "夹爪", min: 500, max: 665, initial: 500, hint: "增大夹紧，645 适合夹方块" },
     { id: 2, name: "腕部旋转", min: 145, max: 500, initial: 145, hint: "增大逆时针，上限待测；大角度旋转注意摄像头线" },
     { id: 3, name: "腕部俯仰", min: 120, max: 500, initial: 500, hint: "减小内缩，120 垂直折下" },
     { id: 4, name: "小臂", min: 500, max: 860, initial: 500, hint: "增大内收，860 垂直折下" },
@@ -1338,19 +1338,41 @@
     if (!document.hidden) pollPresets();
   });
 
-  // Keyboard control: WASD moves the gripper target in the camera's ground
-  // plane, the arrow keys move it vertically. The target starts at the current
-  // gripper position, so the first press only adds one step.
-  var KEY_STEP = 10;
+  // Manual control. WASD and the left stick move the gripper target in the
+  // camera's horizontal view plane; the camera pitch is ignored. The arrow
+  // keys and the right stick move it vertically. The target starts at the
+  // current gripper position, so the first press only adds one step.
+  var KEY_STEP = 4;
+  var KEY_REPEAT_MS = 110;
+  var PAD_DEADZONE = 0.18;
+  var PAD_HORIZONTAL_SPEED = 50;
+  var PAD_VERTICAL_SPEED = 30;
+  var GRIPPER_REST = 550;
+  var GRIPPER_CLAMP = 645;
+  var GRIPPER_TRIGGER_FULL = 0.5;
+  var GRIPPER_TRIGGER_DEADZONE = 0.04;
+  var PAD_IDLE_MS = 250;
+  var WORLD_UP = new THREE.Vector3(0, 1, 0);
   var keyForward = new THREE.Vector3();
   var keyRight = new THREE.Vector3();
+  var lastKeyMove = {};
+  var padGripEngaged = false;
+  var padIdleSince = 0;
+  var lastPadTime = 0;
+  var lastGripNotice = 0;
 
   function cameraGroundAxes() {
+    // Project the view direction onto the ground so the camera pitch does not
+    // change the walking direction.
+    camera.updateMatrixWorld();
     camera.getWorldDirection(keyForward);
     keyForward.y = 0;
-    if (keyForward.lengthSq() < 1e-6) keyForward.set(0, 0, -1);
-    keyForward.normalize();
-    keyRight.crossVectors(keyForward, camera.up).normalize();
+    if (keyForward.lengthSq() < 1e-6) {
+      keyForward.set(0, 0, -1);
+    } else {
+      keyForward.normalize();
+    }
+    keyRight.crossVectors(keyForward, WORLD_UP).normalize();
   }
 
   function clampTarget(point) {
@@ -1360,6 +1382,13 @@
       point.x *= MAX_REACH / radius;
       point.z *= MAX_REACH / radius;
     }
+  }
+
+  function ensureTarget() {
+    if (!ikTargetPoint) {
+      ikTargetPoint = poseSamples(state)[4].clone();
+    }
+    return ikTargetPoint;
   }
 
   function moveTarget(event) {
@@ -1380,21 +1409,169 @@
     if (up !== 0 && (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT")) {
       return;
     }
-    if (forward !== 0 || right !== 0) cameraGroundAxes();
-
-    if (!ikTargetPoint) {
-      ikTargetPoint = poseSamples(state)[4].clone();
-    }
-    ikTargetPoint.addScaledVector(keyForward, forward * KEY_STEP);
-    ikTargetPoint.addScaledVector(keyRight, right * KEY_STEP);
-    ikTargetPoint.y += up * KEY_STEP;
-    clampTarget(ikTargetPoint);
-    solveIK(ikTargetPoint);
-    markTouched();
     event.preventDefault();
+
+    // Browser key repeat is much faster than the arm should move, so repeated
+    // keydowns are limited to one step per interval.
+    var now = performance.now();
+    var throttleKey = key.length === 1 ? key.toLowerCase() : key;
+    if (event.repeat && now - (lastKeyMove[throttleKey] || 0) < KEY_REPEAT_MS) {
+      return;
+    }
+    lastKeyMove[throttleKey] = now;
+
+    if (forward !== 0 || right !== 0) cameraGroundAxes();
+    var target = ensureTarget();
+    target.addScaledVector(keyForward, forward * KEY_STEP);
+    target.addScaledVector(keyRight, right * KEY_STEP);
+    target.y += up * KEY_STEP;
+    clampTarget(target);
+    solveIK(target);
+    markTouched();
+  }
+
+  function padAxis(pad, index) {
+    var value = pad.axes && pad.axes[index];
+    return typeof value === "number" && isFinite(value) ? value : 0;
+  }
+
+  function padButton(pad, index) {
+    var button = pad.buttons && pad.buttons[index];
+    if (!button) return 0;
+    if (typeof button.value === "number" && isFinite(button.value)) {
+      if (button.value > 0) return Math.min(1, button.value);
+      return button.pressed ? 1 : 0;
+    }
+    return button.pressed ? 1 : 0;
+  }
+
+  function padButtonDown(pad) {
+    var buttons = pad.buttons || [];
+    for (var i = 0; i < buttons.length; i++) {
+      if (padButton(pad, i) > 0.5) return true;
+    }
+    return false;
+  }
+
+  function activeGamepad() {
+    if (!navigator.getGamepads) return null;
+    try {
+      var pads = navigator.getGamepads();
+      for (var i = 0; i < pads.length; i++) {
+        if (pads[i] && pads[i].connected !== false) return pads[i];
+      }
+    } catch (error) {
+      // The API is unavailable in some privacy modes.
+    }
+    return null;
+  }
+
+  // Removes the stick's center drift while keeping the full speed at the edge.
+  function stickAmount(value) {
+    var magnitude = Math.abs(value);
+    if (magnitude <= PAD_DEADZONE) return 0;
+    var scaled = (magnitude - PAD_DEADZONE) / (1 - PAD_DEADZONE);
+    return Math.sign(value) * Math.min(1, scaled);
+  }
+
+  function triggerToGripper(value) {
+    var amount = Math.max(0, Math.min(1, value));
+    amount = (amount - GRIPPER_TRIGGER_DEADZONE) /
+      (GRIPPER_TRIGGER_FULL - GRIPPER_TRIGGER_DEADZONE);
+    amount = Math.max(0, Math.min(1, amount));
+    return Math.round(GRIPPER_REST + amount * (GRIPPER_CLAMP - GRIPPER_REST));
+  }
+
+  function setGripper(value) {
+    var joint = JOINTS[0].id;
+    var next = Math.round(clampValue(value, JOINTS[0].min, JOINTS[0].max));
+    if (next === state[joint]) return false;
+    var candidate = copyPose(state);
+    candidate[joint] = next;
+    var hit = poseCollides(candidate);
+    if (hit) {
+      var now = performance.now();
+      if (now - lastGripNotice > 800) {
+        lastGripNotice = now;
+        showLimit(hit.name + "安全限制：夹爪保持在安全位置");
+      }
+      return false;
+    }
+    state[joint] = next;
+    syncUI();
+    applyState();
+    markTouched();
+    return true;
+  }
+
+  function stepGamepad(now) {
+    var pad = activeGamepad();
+    if (!pad) {
+      padGripEngaged = false;
+      padIdleSince = 0;
+      lastPadTime = 0;
+      return;
+    }
+    if (!lastPadTime) lastPadTime = now;
+    var dt = Math.min((now - lastPadTime) / 1000, 0.05);
+    lastPadTime = now;
+
+    var lx = padAxis(pad, 0);
+    var ly = padAxis(pad, 1);
+    var ry = padAxis(pad, 3);
+    var length = Math.sqrt(lx * lx + ly * ly);
+    var forward = 0;
+    var right = 0;
+    if (length > PAD_DEADZONE) {
+      var amount = Math.min(1, (length - PAD_DEADZONE) / (1 - PAD_DEADZONE));
+      right = (lx / length) * amount * PAD_HORIZONTAL_SPEED * dt;
+      forward = -(ly / length) * amount * PAD_HORIZONTAL_SPEED * dt;
+    }
+    var up = -stickAmount(ry) * PAD_VERTICAL_SPEED * dt;
+
+    var trigger = Math.max(padButton(pad, 6), padButton(pad, 7));
+    var anyInput = forward !== 0 || right !== 0 || up !== 0 ||
+      trigger > GRIPPER_TRIGGER_DEADZONE || padButtonDown(pad);
+    if (anyInput) {
+      padGripEngaged = true;
+      padIdleSince = now;
+    }
+
+    if (forward !== 0 || right !== 0 || up !== 0) {
+      var target = ensureTarget();
+      if (forward !== 0 || right !== 0) {
+        cameraGroundAxes();
+        target.addScaledVector(keyForward, forward);
+        target.addScaledVector(keyRight, right);
+      }
+      target.y += up;
+      clampTarget(target);
+      solveIK(target);
+    }
+
+    if (padGripEngaged) {
+      // The trigger rests at 550 and reaches 645 at half travel. Keeping the
+      // rest target engaged for a moment after release lets the jaws open.
+      setGripper(triggerToGripper(trigger));
+      if (anyInput) {
+        markTouched();
+      } else if (now - padIdleSince > PAD_IDLE_MS) {
+        padGripEngaged = false;
+      }
+    }
   }
 
   window.addEventListener("keydown", moveTarget);
+  window.addEventListener("gamepadconnected", function (event) {
+    var pad = event.gamepad;
+    showNotice("手柄已连接：" + (pad && pad.id ? pad.id : "未知"));
+  });
+  window.addEventListener("gamepaddisconnected", function () {
+    padGripEngaged = false;
+    padIdleSince = 0;
+    lastPadTime = 0;
+    showNotice("手柄已断开");
+  });
 
   window.addEventListener("resize", function () {
     camera.aspect = window.innerWidth / window.innerHeight;
@@ -1441,8 +1618,9 @@
     })
     .finally(schedulePoll);
 
-  function animate() {
+  function animate(now) {
     requestAnimationFrame(animate);
+    stepGamepad(typeof now === "number" ? now : performance.now());
     stepIK();
     controls.update();
     renderer.render(scene, camera);
