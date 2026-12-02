@@ -117,14 +117,6 @@
   button:hover {
     background: rgba(110, 168, 254, 0.22);
   }
-  .note {
-    margin: 12px 0 0;
-    padding-top: 10px;
-    border-top: 1px solid var(--line);
-    color: var(--muted);
-    font-size: 10.5px;
-    line-height: 1.6;
-  }
   .hint {
     margin: 10px 0 0;
     color: var(--accent);
@@ -176,11 +168,7 @@
     <button id="reset">初始姿态</button>
     <button id="pose">弯曲姿态</button>
   </div>
-  <p class="hint">拖动夹爪舵机上的青色光环，自动解算 3/4/5/6 号并平滑跟随，拖动中实时同步给 client。</p>
   <p class="hint limit" id="limit" hidden></p>
-  <p class="note">
-    连杆长度按 ArmParam.md 的旋转中心距离绘制。底座立柱高度和连杆截面是显示估值，舵机体积已简化。模型做关节限位和桌面碰撞检查，不检查箱体、传送带或线缆碰撞。夹爪抓点和连杆需要高于桌面 12 mm。多个网页通过 arm_server.py 同步同一姿态。初始姿态使用安全 stand（2 号 145，6 号 490）。
-  </p>
 </div>
 
 <div class="tip">拖动旋转 · 滚轮缩放 · 右键平移 · 拖青色光环解算</div>
@@ -218,8 +206,20 @@
   // Visual mount height from the table to the shoulder axis.
   var BASE_HEIGHT = 26;
 
-  // Keep the gripper and link centerlines at least this far above the table.
-  var TABLE_CLEARANCE = 12;
+  // Collision planes. The arm must stay at least `clearance` mm on the side
+  // each normal points to. `point` is any point on the plane. The same data
+  // draws the surface (`size` and `divisions`), so a wall or a box face is one
+  // more entry here.
+  var COLLISION_PLANES = [
+    {
+      name: "桌面",
+      normal: new THREE.Vector3(0, 1, 0),
+      point: new THREE.Vector3(0, 0, 0),
+      clearance: 12,
+      size: 620,
+      divisions: 31
+    }
+  ];
 
   // Keep in sync with arm_params.py.
   var JOINTS = [
@@ -243,7 +243,7 @@
   scene.background = new THREE.Color(0x0b1017);
 
   var camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 1, 3000);
-  camera.position.set(430, 340, 500);
+  camera.position.set(460, 360, -260);
 
   var renderer = new THREE.WebGLRenderer({ antialias: true });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
@@ -256,7 +256,7 @@
   document.body.appendChild(renderer.domElement);
 
   var controls = new THREE.OrbitControls(camera, renderer.domElement);
-  controls.target.set(0, 195, 0);
+  controls.target.set(30, 190, 40);
   controls.enableDamping = true;
   controls.dampingFactor = 0.08;
   controls.minDistance = 180;
@@ -285,20 +285,36 @@
   rimLight.position.set(-260, 220, -220);
   scene.add(rimLight);
 
-  var shadowPlane = new THREE.Mesh(
-    new THREE.PlaneGeometry(600, 600),
-    new THREE.ShadowMaterial({ opacity: 0.32 })
-  );
-  shadowPlane.rotation.x = -Math.PI / 2;
-  shadowPlane.position.y = -0.2;
-  shadowPlane.receiveShadow = true;
-  scene.add(shadowPlane);
+  // Draws one collision plane. The group's local +Z is the plane normal, so a
+  // single transform covers the shadow catcher and the grid.
+  function buildPlaneVisual(spec) {
+    var group = new THREE.Group();
+    group.position.copy(spec.point);
+    group.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), spec.normal);
 
-  var grid = new THREE.GridHelper(600, 30, 0x35445a, 0x1f2a38);
-  grid.position.y = 0.2;
-  grid.material.transparent = true;
-  grid.material.opacity = 0.6;
-  scene.add(grid);
+    var shadow = new THREE.Mesh(
+      new THREE.PlaneGeometry(spec.size, spec.size),
+      new THREE.ShadowMaterial({ opacity: 0.32 })
+    );
+    shadow.position.z = -0.2;
+    shadow.receiveShadow = true;
+    group.add(shadow);
+
+    var grid = new THREE.GridHelper(spec.size, spec.divisions, 0x35445a, 0x1f2a38);
+    grid.rotation.x = Math.PI / 2;
+    grid.position.z = 0.2;
+    grid.material.transparent = true;
+    grid.material.opacity = 0.6;
+    group.add(grid);
+    return group;
+  }
+
+  COLLISION_PLANES.forEach(function (spec) {
+    spec.plane = new THREE.Plane().setFromNormalAndCoplanarPoint(
+      spec.normal, spec.point
+    );
+    scene.add(buildPlaneVisual(spec));
+  });
 
   var mat = {
     base: new THREE.MeshStandardMaterial({ color: 0x2f3a48, roughness: 0.55, metalness: 0.35 }),
@@ -450,38 +466,85 @@
     return copy;
   }
 
-  // Returns the lowest world-space Y of the arm centerline and jaw tips.
-  // The base yaw does not change height, so the chain stays in the X-Y plane.
-  function poseMinY(pose) {
+  // Returns the world-space points the plane check samples: the joint
+  // centerline and three jaw points. Base yaw is applied here, so a plane at
+  // any orientation can be tested.
+  function poseSamples(pose) {
     var t5 = (500 - pose[5]) * UNIT * D;
     var t4 = t5 + (pose[4] - 500) * UNIT * D;
     var t3 = t4 + (500 - pose[3]) * UNIT * D;
     var roll = (pose[2] - 500) * UNIT * D;
-    var y = BASE_HEIGHT;
-    var minY = y;
+    var yaw = (pose[6] - 500) * UNIT * D;
+    var cosYaw = Math.cos(yaw);
+    var sinYaw = Math.sin(yaw);
+    var points = [];
 
-    y += LINK.upperArm * Math.cos(t5);
-    minY = Math.min(minY, y);
-    y += LINK.forearm * Math.cos(t4);
-    minY = Math.min(minY, y);
-    y += LINK.wristPitchToRoll * Math.cos(t3);
-    minY = Math.min(minY, y);
-    y += LINK.rollToGripper * Math.cos(t3);
-    minY = Math.min(minY, y);
+    function place(x, y, z) {
+      var localX = LINK.baseToShoulder + x;
+      points.push(new THREE.Vector3(
+        localX * cosYaw + z * sinYaw,
+        BASE_HEIGHT + y,
+        -localX * sinYaw + z * cosYaw
+      ));
+    }
+
+    place(0, 0, 0);
+
+    var ax = -Math.sin(t5);
+    var ay = Math.cos(t5);
+    var elbowX = LINK.upperArm * ax;
+    var elbowY = LINK.upperArm * ay;
+    place(elbowX, elbowY, 0);
+
+    var bx = -Math.sin(t4);
+    var by = Math.cos(t4);
+    var wristX = elbowX + LINK.forearm * bx;
+    var wristY = elbowY + LINK.forearm * by;
+    place(wristX, wristY, 0);
+
+    var cx = -Math.sin(t3);
+    var cy = Math.cos(t3);
+    var rollX = wristX + LINK.wristPitchToRoll * cx;
+    var rollY = wristY + LINK.wristPitchToRoll * cy;
+    place(rollX, rollY, 0);
+
+    var gripX = rollX + LINK.rollToGripper * cx;
+    var gripY = rollY + LINK.rollToGripper * cy;
+    place(gripX, gripY, 0);
 
     var jaw = jawHalfAngle(pose[1]);
     var forward = LINK.finger * Math.cos(jaw);
     var side = LINK.finger * Math.sin(jaw);
-    var localXy = Math.cos(roll) * Math.sin(t3);
-    var localYy = Math.cos(t3);
-    minY = Math.min(minY, y + forward * localYy - side * localXy);
-    minY = Math.min(minY, y + forward * localYy + side * localXy);
-    minY = Math.min(minY, y + LINK.finger * localYy);
-    return minY;
+    var lateral = Math.cos(roll) * side;
+    var outOfPlane = Math.sin(roll) * side;
+    var px = Math.cos(t3);
+    var py = Math.sin(t3);
+    place(
+      gripX + forward * cx - lateral * px,
+      gripY + forward * cy - lateral * py,
+      -outOfPlane
+    );
+    place(
+      gripX + forward * cx + lateral * px,
+      gripY + forward * cy + lateral * py,
+      outOfPlane
+    );
+    place(gripX + LINK.finger * cx, gripY + LINK.finger * cy, 0);
+    return points;
   }
 
+  // Returns the first plane the pose violates, or null when it clears them all.
   function poseCollides(pose) {
-    return poseMinY(pose) < TABLE_CLEARANCE;
+    var points = poseSamples(pose);
+    for (var i = 0; i < COLLISION_PLANES.length; i++) {
+      var spec = COLLISION_PLANES[i];
+      for (var j = 0; j < points.length; j++) {
+        if (spec.plane.distanceToPoint(points[j]) < spec.clearance) {
+          return spec;
+        }
+      }
+    }
+    return null;
   }
 
   function applyState() {
@@ -645,9 +708,10 @@
       ikTargetPose = null;
       return;
     }
-    if (poseCollides(candidate)) {
+    var hit = poseCollides(candidate);
+    if (hit) {
       ikTargetPose = null;
-      showLimit("桌面安全限制：已阻止夹爪继续下降");
+      showLimit(hit.name + "安全限制：已停在最后一个安全姿态");
       return;
     }
     for (var j = 3; j <= 6; j++) state[j] = candidate[j];
@@ -684,10 +748,12 @@
       var valueNumber = Number(input.value);
       var candidate = copyPose(state);
       candidate[joint.id] = valueNumber;
-      if (poseCollides(candidate)) {
+      var hit = poseCollides(candidate);
+      if (hit) {
         input.value = state[joint.id];
         value.textContent = state[joint.id];
-        showLimit("桌面安全限制：该角度会让夹爪或连杆低于桌面");
+        showLimit(hit.name + "安全限制：该角度会让夹爪或连杆进入 "
+          + hit.clearance + " mm 范围内");
         return;
       }
       ikTargetPose = null;
@@ -799,8 +865,10 @@
       if (value !== state[joint.id]) changed = true;
     });
     if (!changed) return "same";
-    if (poseCollides(candidate)) {
-      showLimit("服务器姿态低于桌面安全高度，已忽略");
+    var hit = poseCollides(candidate);
+    if (hit) {
+      showLimit("服务器姿态进入 " + hit.name + " "
+        + hit.clearance + " mm 范围内，已忽略");
       return "unsafe";
     }
     ikTargetPose = null;
@@ -878,8 +946,10 @@
         );
       }
     });
-    if (poseCollides(candidate)) {
-      showLimit("桌面安全限制：" + label + "会碰到桌面");
+    var hit = poseCollides(candidate);
+    if (hit) {
+      showLimit(hit.name + "安全限制：" + label + "会进入 "
+        + hit.clearance + " mm 范围内");
       return;
     }
     ikTargetPose = null;
