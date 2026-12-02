@@ -75,8 +75,32 @@ def check_uart(uart, require_connection=True):
         raise ConnectionError("下位机通信超时，停止发送机械臂动作")
 
 
-def apply_pose(uart, pose, previous=None):
-    """Sends a changed pose using the same action format as vendor stand."""
+MAX_ROWS = 10  # setArmActions accepts ten rows.
+MAX_STEP = 40  # Keeps each interpolated row near the poses the page checked.
+
+
+def build_rows(previous, pose, rows):
+    """Builds a multi-row action group that walks from previous to pose."""
+    if previous is None:
+        previous = pose
+    deltas = {joint: pose[joint] - previous[joint] for joint in range(1, 7)}
+    largest = max(abs(delta) for delta in deltas.values())
+    steps = max(1, (largest + MAX_STEP - 1) // MAX_STEP)
+    count = max(2, min(MAX_ROWS, max(rows, steps + 1)))
+    group = []
+    for index in range(count):
+        group.append(
+            tuple(
+                previous[joint] + round(deltas[joint] * index / (count - 1))
+                for joint in range(1, 7)
+            )
+            + (0,)
+        )
+    return tuple(group)
+
+
+def apply_pose(uart, pose, previous=None, rows=2):
+    """Sends a changed pose as one multi-row action group."""
     changed = [
         joint
         for joint in sorted(pose)
@@ -85,18 +109,12 @@ def apply_pose(uart, pose, previous=None):
     if changed:
         check_uart(uart)
         # The controller slows down when it receives a stream of separate
-        # one-row actions. Send a complete two-row group instead, matching
-        # the vendor presets: the previous target first, then the new one.
-        rows = [tuple(pose[joint] for joint in range(1, 7)) + (0,)]
-        if previous is not None:
-            rows.insert(
-                0, tuple(previous[joint] for joint in range(1, 7)) + (0,)
-            )
-        else:
-            rows.append(rows[0])
-        uart.setArmActions(tuple(rows))
+        # one-row actions. A multi-row group keeps the motion continuous, and
+        # the extra rows also carry the path between two targets.
+        group = build_rows(previous, pose, rows)
+        uart.setArmActions(group)
         print(
-            f"[Apply] {format_pose(pose)}  changed={changed}  rows=2 wait=0",
+            f"[Apply] {format_pose(pose)}  changed={changed}  rows={len(group)} wait=0",
             flush=True,
         )
     return changed
@@ -209,7 +227,9 @@ def run_arm(args, base, target_pose):
                 continue
 
             if pose != last:
-                apply_pose(uart, pose, last)
+                # Each group is paced by the serial writes inside
+                # setArmActions, so the poll rate only sets the idle cadence.
+                apply_pose(uart, pose, last, args.rows)
                 last = pose
             time.sleep(delay)
     except Exception as exc:
@@ -237,7 +257,13 @@ def main():
     parser.add_argument("--server", default="127.0.0.1", help="服务器主机或完整地址")
     parser.add_argument("--port", type=int, default=8000, help="服务器未指定端口时使用")
     parser.add_argument("--serial", default="/dev/ttyUSB0", help="机械臂串口")
-    parser.add_argument("--rate", type=float, default=20.0, help="轮询频率 Hz")
+    parser.add_argument("--rate", type=float, default=30.0, help="轮询频率 Hz")
+    parser.add_argument(
+        "--rows",
+        type=int,
+        default=4,
+        help=f"每组动作的插值行数 2~{MAX_ROWS}，行数越多轨迹越细",
+    )
     parser.add_argument("--dry-run", action="store_true", help="不打开串口，只打印姿态")
     parser.add_argument("--yes", action="store_true", help="跳过启动确认")
     parser.add_argument("--trace-serial", action="store_true", help="打印实际发送的串口帧")
@@ -246,6 +272,8 @@ def main():
 
     if args.rate <= 0:
         parser.error("--rate 必须大于 0")
+    if not 2 <= args.rows <= MAX_ROWS:
+        parser.error(f"--rows 必须在 2~{MAX_ROWS} 之间")
 
     try:
         base = normalize_base(args.server, args.port)
