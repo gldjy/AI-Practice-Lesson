@@ -11,10 +11,12 @@ The page is available at http://127.0.0.1:8000/arm_model.html.
 
 import argparse
 import json
+import os
 import posixpath
 import socket
 import threading
 import time
+import uuid
 import webbrowser
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -24,6 +26,234 @@ from arm_params import DEFAULT_POSE, JOINTS, format_pose, normalize_pose
 
 WORKS_DIR = Path(__file__).resolve().parent
 API_PATH = "/api/pose"
+PRESETS_PATH = "/api/presets"
+PRESET_FILE = Path(
+    os.environ.get("ARM_PRESETS_PATH") or (WORKS_DIR / ".data" / "presets.json")
+)
+
+BUILTIN_PRESETS = (
+    {"id": "stand", "name": "初始姿态", "pose": dict(DEFAULT_POSE)},
+    {
+        "id": "bent",
+        "name": "弯曲姿态",
+        "pose": {1: 500, 2: 145, 3: 120, 4: 860, 5: 650, 6: 500},
+    },
+)
+
+PRESET_NAME_LIMIT = 24
+
+
+class PresetError(ValueError):
+    """A preset request that should be reported to the page."""
+
+    def __init__(self, message, status=400):
+        super().__init__(message)
+        self.status = status
+
+
+def preset_name(raw):
+    """Validates a user-supplied action group name."""
+    if not isinstance(raw, str):
+        raise PresetError("动作组名称必须是字符串")
+    name = raw.strip()
+    if not name:
+        raise PresetError("动作组名称不能为空")
+    if len(name) > PRESET_NAME_LIMIT:
+        raise PresetError(f"动作组名称不能超过 {PRESET_NAME_LIMIT} 个字符")
+    return name
+
+
+def preset_pose(raw):
+    """Validates a full six-joint pose for a preset."""
+    try:
+        return normalize_pose(raw)
+    except ValueError as exc:
+        raise PresetError(str(exc)) from exc
+
+
+class PresetStore:
+    """Persists named poses under .data/presets.json."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.lock = threading.Lock()
+        self.presets = []
+        self.rev = 0
+        self.updated = time.time()
+        self._load()
+
+    def _load(self):
+        dirty = False
+        items = []
+        rev = 0
+        updated = time.time()
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                items = raw.get("presets", [])
+                if isinstance(raw.get("rev"), int) and raw["rev"] >= 0:
+                    rev = raw["rev"]
+                if isinstance(raw.get("updated"), (int, float)):
+                    updated = float(raw["updated"])
+            elif isinstance(raw, list):
+                items = raw
+            if not isinstance(items, list):
+                raise ValueError("presets 必须是列表")
+        except FileNotFoundError:
+            dirty = True
+        except (OSError, ValueError) as exc:
+            print(f"[Warning] 读取动作组失败: {exc}")
+            self._backup()
+            dirty = True
+
+        builtin_ids = {builtin["id"] for builtin in BUILTIN_PRESETS}
+        loaded = {}
+        for item in items:
+            try:
+                preset_id = str(item["id"])
+                name = preset_name(item["name"])
+                pose = normalize_pose(item["pose"])
+            except (KeyError, TypeError, ValueError):
+                dirty = True
+                continue
+            if preset_id in builtin_ids:
+                dirty = True
+                continue
+            loaded[preset_id] = {
+                "id": preset_id,
+                "name": name,
+                "pose": pose,
+                "builtin": False,
+            }
+
+        self.presets = [
+            {
+                "id": builtin["id"],
+                "name": builtin["name"],
+                "pose": dict(builtin["pose"]),
+                "builtin": True,
+            }
+            for builtin in BUILTIN_PRESETS
+        ] + list(loaded.values())
+        self.rev = rev
+        self.updated = updated
+
+        if dirty:
+            with self.lock:
+                self._save()
+
+    def _backup(self):
+        try:
+            self.path.replace(self.path.with_suffix(".json.bak"))
+        except OSError:
+            pass
+
+    def _save(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "version": 1,
+            "rev": self.rev,
+            "updated": self.updated,
+            "presets": [
+                {
+                    "id": preset["id"],
+                    "name": preset["name"],
+                    "pose": preset["pose"],
+                    "builtin": preset["builtin"],
+                }
+                for preset in self.presets
+            ],
+        }
+        temp = self.path.with_name(self.path.name + ".tmp")
+        temp.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(temp, self.path)
+
+    def payload(self):
+        with self.lock:
+            return {
+                "rev": self.rev,
+                "updated": self.updated,
+                "presets": [
+                    {
+                        "id": preset["id"],
+                        "name": preset["name"],
+                        "pose": dict(preset["pose"]),
+                        "builtin": preset["builtin"],
+                    }
+                    for preset in self.presets
+                ],
+            }
+
+    def snapshot(self):
+        return self.payload()["presets"]
+
+    def _touch(self):
+        self.rev += 1
+        self.updated = time.time()
+
+    def _find(self, preset_id):
+        for preset in self.presets:
+            if preset["id"] == preset_id:
+                return preset
+        raise PresetError("动作组不存在", 404)
+
+    def create(self, name, pose):
+        name = preset_name(name)
+        pose = preset_pose(pose)
+        with self.lock:
+            preset = {
+                "id": uuid.uuid4().hex[:12],
+                "name": name,
+                "pose": pose,
+                "builtin": False,
+            }
+            self.presets.append(preset)
+            self._touch()
+            self._save()
+            return {
+                "id": preset["id"],
+                "name": preset["name"],
+                "pose": dict(preset["pose"]),
+                "builtin": False,
+            }
+
+    def update(self, preset_id, name=None, pose=None):
+        with self.lock:
+            preset = self._find(preset_id)
+            if preset["builtin"]:
+                raise PresetError("内置动作组不能修改", 403)
+            if name is not None:
+                preset["name"] = preset_name(name)
+            if pose is not None:
+                preset["pose"] = preset_pose(pose)
+            self._touch()
+            self._save()
+
+    def delete(self, preset_id):
+        with self.lock:
+            preset = self._find(preset_id)
+            if preset["builtin"]:
+                raise PresetError("内置动作组不能删除", 403)
+            self.presets.remove(preset)
+            self._touch()
+            self._save()
+
+
+PRESETS = None
+PRESET_INIT_LOCK = threading.Lock()
+
+
+def get_presets():
+    """Creates the shared store on first use, after any test patch."""
+    global PRESETS
+    if PRESETS is None:
+        with PRESET_INIT_LOCK:
+            if PRESETS is None:
+                PRESETS = PresetStore(PRESET_FILE)
+    return PRESETS
 
 
 def normalized_path(raw):
@@ -84,6 +314,9 @@ class Handler(SimpleHTTPRequestHandler):
         if path == API_PATH:
             self.send_json(STATE.payload())
             return
+        if path == PRESETS_PATH:
+            self.send_json(get_presets().payload())
+            return
         if path == "/api/joints":
             self.send_json({"joints": JOINTS})
             return
@@ -101,6 +334,9 @@ class Handler(SimpleHTTPRequestHandler):
 
     def do_POST(self):
         path = normalized_path(self.path)
+        if path == PRESETS_PATH:
+            self.create_preset()
+            return
         if path != API_PATH:
             self.send_error(404)
             return
@@ -126,6 +362,70 @@ class Handler(SimpleHTTPRequestHandler):
 
         STATE.update(pose)
         self.send_json(STATE.payload())
+
+    def do_PUT(self):
+        path = normalized_path(self.path)
+        preset_id = self.preset_id(path)
+        if preset_id is None:
+            self.send_error(404)
+            return
+        store = get_presets()
+        try:
+            payload = self.read_json()
+            if not isinstance(payload, dict):
+                raise PresetError("请求体必须是对象")
+            if "name" not in payload and "pose" not in payload:
+                raise PresetError("没有需要更新的字段")
+            store.update(preset_id, payload.get("name"), payload.get("pose"))
+        except PresetError as exc:
+            self.send_json({"error": str(exc)}, exc.status)
+            return
+        self.send_json(store.payload())
+
+    def do_DELETE(self):
+        path = normalized_path(self.path)
+        preset_id = self.preset_id(path)
+        if preset_id is None:
+            self.send_error(404)
+            return
+        store = get_presets()
+        try:
+            store.delete(preset_id)
+        except PresetError as exc:
+            self.send_json({"error": str(exc)}, exc.status)
+            return
+        self.send_json(store.payload())
+
+    def create_preset(self):
+        store = get_presets()
+        try:
+            payload = self.read_json()
+            if not isinstance(payload, dict):
+                raise PresetError("请求体必须是对象")
+            store.create(payload.get("name"), payload.get("pose"))
+        except PresetError as exc:
+            self.send_json({"error": str(exc)}, exc.status)
+            return
+        self.send_json(store.payload())
+
+    def read_json(self, limit=64 * 1024):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        if length <= 0 or length > limit:
+            raise PresetError("请求体为空或过大")
+        try:
+            return json.loads(self.rfile.read(length).decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise PresetError(f"无效的 JSON: {exc}") from exc
+
+    @staticmethod
+    def preset_id(path):
+        prefix = PRESETS_PATH + "/"
+        if not path.startswith(prefix):
+            return None
+        return path[len(prefix):] or None
 
     def send_json(self, payload, status=200):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")

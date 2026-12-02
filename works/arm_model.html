@@ -98,10 +98,71 @@
     accent-color: var(--accent);
     cursor: pointer;
   }
-  .btns {
+  .presets {
+    margin-top: 16px;
+    padding-top: 12px;
+    border-top: 1px solid var(--line);
+  }
+  .presets-head {
     display: flex;
+    align-items: center;
+    justify-content: space-between;
     gap: 8px;
-    margin-top: 14px;
+    color: #c7d3e3;
+    font-size: 12px;
+  }
+  .presets-head button {
+    flex: none;
+    padding: 3px 8px;
+    font-size: 11px;
+  }
+  .preset {
+    margin-top: 6px;
+    padding: 7px 8px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.02);
+    cursor: pointer;
+  }
+  .preset:hover,
+  .preset:focus-visible {
+    border-color: rgba(110, 168, 254, 0.5);
+    background: rgba(110, 168, 254, 0.09);
+    outline: none;
+  }
+  .preset-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .preset-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 12px;
+  }
+  .preset-tag {
+    flex: none;
+    padding: 1px 6px;
+    color: var(--muted);
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    font-size: 9.5px;
+  }
+  .preset-tools {
+    display: flex;
+    gap: 4px;
+    margin-top: 6px;
+  }
+  .preset-tools button {
+    flex: 1;
+    padding: 3px 2px;
+    font-size: 10px;
+  }
+  .preset-tools button:disabled {
+    opacity: 0.3;
+    cursor: not-allowed;
   }
   button {
     flex: 1;
@@ -164,14 +225,18 @@
   </div>
   <p class="sub">尺寸单位 mm · 角度 0~1000 对应 0~240°</p>
   <div id="controls"></div>
-  <div class="btns">
-    <button id="reset">初始姿态</button>
-    <button id="pose">弯曲姿态</button>
+  <div class="presets">
+    <div class="presets-head">
+      <span>动作组</span>
+      <button id="presetAdd">+ 新建</button>
+    </div>
+    <div id="presetList"></div>
   </div>
   <p class="hint limit" id="limit" hidden></p>
+  <p class="hint" id="notice" hidden></p>
 </div>
 
-<div class="tip">拖动旋转 · 滚轮缩放 · 右键平移 · 拖青色光环解算</div>
+<div class="tip">WASD 平移 · 上下键升降 · 拖动旋转 · 滚轮缩放 · 右键平移</div>
 <div id="error" hidden></div>
 
 <script>
@@ -232,6 +297,7 @@
   ];
 
   var STAND_POSE = { 1: 500, 2: 145, 3: 500, 4: 500, 5: 500, 6: 490 };
+  var BENT_POSE = { 1: 500, 2: 145, 3: 120, 4: 860, 5: 650, 6: 500 };
 
   // Degrees per protocol unit. 0~1000 maps to 0~240 degrees.
   var UNIT = 0.24;
@@ -357,6 +423,7 @@
 
   // Everything above the base plate turns with joint 6.
   var baseYaw = new THREE.Group();
+  baseYaw.name = "baseYaw";
   scene.add(baseYaw);
 
   var turret = new THREE.Mesh(new THREE.CylinderGeometry(26, 29, 12, 48), mat.base);
@@ -384,6 +451,7 @@
 
   // Joint 5: shoulder pitch. Value below 500 tilts inward, toward -X.
   var shoulder = new THREE.Group();
+  shoulder.name = "shoulder";
   shoulder.position.set(LINK.baseToShoulder, BASE_HEIGHT, 0);
   baseYaw.add(shoulder);
   shoulder.add(jointPuck(11, 16, "z"));
@@ -391,6 +459,7 @@
 
   // Joint 4: elbow. Value above 500 folds inward, toward -X.
   var elbow = new THREE.Group();
+  elbow.name = "elbow";
   elbow.position.y = LINK.upperArm;
   shoulder.add(elbow);
   elbow.add(jointPuck(10, 15, "z"));
@@ -398,6 +467,7 @@
 
   // Joint 3: wrist pitch. Value below 500 folds down, toward -Y.
   var wristPitch = new THREE.Group();
+  wristPitch.name = "wristPitch";
   wristPitch.position.y = LINK.forearm;
   elbow.add(wristPitch);
   wristPitch.add(jointPuck(8.5, 13, "z"));
@@ -405,6 +475,7 @@
 
   // Joint 2: wrist roll around the link axis.
   var wristRoll = new THREE.Group();
+  wristRoll.name = "wristRoll";
   wristRoll.position.y = LINK.wristPitchToRoll;
   wristPitch.add(wristRoll);
   wristRoll.add(jointPuck(10, 12, "y"));
@@ -433,27 +504,12 @@
 
   var jawLeft = new THREE.Group();
   var jawRight = new THREE.Group();
+  jawLeft.name = "jawLeft";
+  jawRight.name = "jawRight";
   jawLeft.add(makeFinger());
   jawRight.add(makeFinger());
   gripper.add(jawLeft);
   gripper.add(jawRight);
-
-  // Draggable handle at the gripper servo rotation center.
-  var handleGroup = new THREE.Group();
-  gripper.add(handleGroup);
-
-  var handleRing = new THREE.Mesh(
-    new THREE.TorusGeometry(13, 1.6, 10, 40),
-    new THREE.MeshBasicMaterial({ color: 0x39d0ff })
-  );
-  handleRing.rotation.x = Math.PI / 2;
-  handleGroup.add(handleRing);
-
-  var handleHit = new THREE.Mesh(
-    new THREE.SphereGeometry(18, 16, 12),
-    new THREE.MeshBasicMaterial({ transparent: true, opacity: 0, depthWrite: false })
-  );
-  handleGroup.add(handleHit);
 
   function jawHalfAngle(value) {
     var t = THREE.MathUtils.clamp((value - 500) / (665 - 500), 0, 1);
@@ -464,6 +520,59 @@
     var copy = {};
     JOINTS.forEach(function (joint) { copy[joint.id] = pose[joint.id]; });
     return copy;
+  }
+
+  // Semi-transparent copy of the arm, used to preview an action group on hover.
+  var ghostMaterials = new Map();
+  function ghostMaterial(material) {
+    if (ghostMaterials.has(material.uuid)) {
+      return ghostMaterials.get(material.uuid);
+    }
+    var clone = material.clone();
+    clone.transparent = true;
+    clone.opacity = 0.32;
+    clone.depthWrite = false;
+    ghostMaterials.set(material.uuid, clone);
+    return clone;
+  }
+
+  var ghost = baseYaw.clone(true);
+  ghost.traverse(function (node) {
+    if (!node.isMesh && !node.isLineSegments) return;
+    node.castShadow = false;
+    node.receiveShadow = false;
+    if (Array.isArray(node.material)) {
+      node.material = node.material.map(ghostMaterial);
+    } else if (node.material) {
+      node.material = ghostMaterial(node.material);
+    }
+  });
+  ghost.visible = false;
+  scene.add(ghost);
+
+  var ghostParts = {
+    shoulder: ghost.getObjectByName("shoulder"),
+    elbow: ghost.getObjectByName("elbow"),
+    wristPitch: ghost.getObjectByName("wristPitch"),
+    wristRoll: ghost.getObjectByName("wristRoll"),
+    jawLeft: ghost.getObjectByName("jawLeft"),
+    jawRight: ghost.getObjectByName("jawRight")
+  };
+
+  function previewPose(pose) {
+    ghost.rotation.y = (pose[6] - 500) * UNIT * D;
+    ghostParts.shoulder.rotation.z = (500 - pose[5]) * UNIT * D;
+    ghostParts.elbow.rotation.z = (pose[4] - 500) * UNIT * D;
+    ghostParts.wristPitch.rotation.z = (500 - pose[3]) * UNIT * D;
+    ghostParts.wristRoll.rotation.y = (pose[2] - 500) * UNIT * D;
+    var jaw = jawHalfAngle(pose[1]);
+    ghostParts.jawLeft.rotation.z = jaw;
+    ghostParts.jawRight.rotation.z = -jaw;
+    ghost.visible = true;
+  }
+
+  function hidePreview() {
+    ghost.visible = false;
   }
 
   // Returns the world-space points the plane check samples: the joint
@@ -567,6 +676,7 @@
   var IK_LAST = LINK.wristPitchToRoll + LINK.rollToGripper;
   var MAX_REACH = LINK.upperArm + LINK.forearm + IK_LAST;
   var ikTargetPose = null;
+  var ikTargetPoint = null;
 
   function clampValue(value, low, high) {
     return Math.max(low, Math.min(high, value));
@@ -711,6 +821,9 @@
     var hit = poseCollides(candidate);
     if (hit) {
       ikTargetPose = null;
+      if (ikTargetPoint) {
+        ikTargetPoint.copy(poseSamples(state)[4]);
+      }
       showLimit(hit.name + "安全限制：已停在最后一个安全姿态");
       return;
     }
@@ -757,6 +870,7 @@
         return;
       }
       ikTargetPose = null;
+      ikTargetPoint = null;
       state[joint.id] = valueNumber;
       value.textContent = input.value;
       applyState();
@@ -872,6 +986,7 @@
       return "unsafe";
     }
     ikTargetPose = null;
+    ikTargetPoint = null;
     JOINTS.forEach(function (joint) { state[joint.id] = candidate[joint.id]; });
     syncUI();
     applyState();
@@ -886,7 +1001,7 @@
   function pollPose() {
     pollTimer = null;
     if (pollInFlight) return;
-    if (syncInFlight || draggingHandle || performance.now() < localLockUntil) {
+    if (syncInFlight || performance.now() < localLockUntil) {
       pollDelay = POLL_INTERVAL;
       schedulePoll();
       return;
@@ -903,7 +1018,7 @@
       .then(function (data) {
         syncEnabled = true;
         pollDelay = POLL_INTERVAL;
-        if (syncInFlight || draggingHandle || performance.now() < localLockUntil) return;
+        if (syncInFlight || performance.now() < localLockUntil) return;
         var seq = data && typeof data.seq === "number" ? data.seq : null;
         var updated = data && typeof data.updated === "number" ? data.updated : null;
         if (seq !== null && lastSeq !== null && seq <= lastSeq) {
@@ -953,110 +1068,333 @@
       return;
     }
     ikTargetPose = null;
+    ikTargetPoint = null;
     JOINTS.forEach(function (joint) { state[joint.id] = candidate[joint.id]; });
     syncUI();
     applyState();
     markTouched();
   }
 
-  document.getElementById("reset").addEventListener("click", function () {
-    setPose(STAND_POSE, "初始姿态");
-  });
+  var PRESETS_URL = "./api/presets";
+  var PRESET_POLL_INTERVAL = 2000;
+  var presets = [];
+  var presetRev = null;
+  var presetUpdated = null;
+  var presetPollTimer = null;
+  var presetPollInFlight = false;
+  var presetListEl = document.getElementById("presetList");
+  var previewPresetId = null;
+  var noticeTimer = null;
 
-  document.getElementById("pose").addEventListener("click", function () {
-    setPose({ 1: 500, 2: 145, 3: 120, 4: 860, 5: 650, 6: 500 }, "弯曲姿态");
-  });
-
-  // Drag the gripper servo handle to solve joints 3/4/5/6.
-  var raycaster = new THREE.Raycaster();
-  var pointer = new THREE.Vector2();
-  var dragPlane = new THREE.Plane();
-  var draggingHandle = false;
-  var targetMarker = new THREE.Mesh(
-    new THREE.SphereGeometry(4, 12, 8),
-    new THREE.MeshBasicMaterial({
-      color: 0x39d0ff,
-      transparent: true,
-      opacity: 0.85,
-      depthTest: false
-    })
-  );
-  targetMarker.renderOrder = 10;
-  targetMarker.visible = false;
-  scene.add(targetMarker);
-
-  function updatePointer(event) {
-    var rect = renderer.domElement.getBoundingClientRect();
-    pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
-    pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+  function showNotice(text) {
+    var el = document.getElementById("notice");
+    el.textContent = text;
+    el.hidden = false;
+    if (noticeTimer) window.clearTimeout(noticeTimer);
+    noticeTimer = window.setTimeout(function () { el.hidden = true; }, 2000);
   }
 
-  function hitHandle() {
-    raycaster.setFromCamera(pointer, camera);
-    return raycaster.intersectObject(handleHit, false).length > 0;
+  function presetText(pose) {
+    return [1, 2, 3, 4, 5, 6].map(function (joint) {
+      return joint + ":" + pose[joint];
+    }).join(" ");
   }
 
-  function onPointerDown(event) {
-    if (event.button !== 0 || !event.isPrimary) return;
-    updatePointer(event);
-    if (!hitHandle()) return;
-
-    draggingHandle = true;
-    ikTargetPose = null;
-    localLockUntil = performance.now() + 300;
-    controls.enabled = false;
-    renderer.domElement.style.cursor = "grabbing";
-    renderer.domElement.setPointerCapture(event.pointerId);
-
-    var start = handleGroup.getWorldPosition(new THREE.Vector3());
-    var normal = camera.getWorldDirection(new THREE.Vector3());
-    dragPlane.setFromNormalAndCoplanarPoint(normal, start);
-    targetMarker.position.copy(start);
-    targetMarker.visible = true;
-
-    event.preventDefault();
-    event.stopPropagation();
+  function copyText(text, okText) {
+    function fallback() {
+      var area = document.createElement("textarea");
+      area.value = text;
+      area.style.position = "fixed";
+      area.style.opacity = "0";
+      document.body.appendChild(area);
+      area.select();
+      try {
+        var copied = document.execCommand("copy");
+        showNotice(copied ? okText : "复制失败");
+      } catch (error) {
+        showNotice("复制失败");
+      }
+      document.body.removeChild(area);
+    }
+    if (navigator.clipboard && window.isSecureContext) {
+      navigator.clipboard.writeText(text).then(function () {
+        showNotice(okText);
+      }, fallback);
+    } else {
+      fallback();
+    }
   }
 
-  function onPointerMove(event) {
-    updatePointer(event);
+  function findPreset(id) {
+    for (var i = 0; i < presets.length; i++) {
+      if (presets[i].id === id) return presets[i];
+    }
+    return null;
+  }
 
-    if (!draggingHandle) {
-      renderer.domElement.style.cursor = hitHandle() ? "grab" : "default";
+  // Applies a preset payload only when it is newer than what this page has.
+  // A restarted server starts again at rev 0, so its newer timestamp wins.
+  function applyPresetData(data) {
+    var rev = data && typeof data.rev === "number" ? data.rev : null;
+    var updated = data && typeof data.updated === "number" ? data.updated : null;
+    if (rev !== null && presetRev !== null && rev <= presetRev) {
+      if (!(updated !== null && presetUpdated !== null && updated > presetUpdated)) {
+        return false;
+      }
+    }
+    if (rev !== null) presetRev = rev;
+    if (updated !== null) presetUpdated = updated;
+    presets = data && Array.isArray(data.presets) ? data.presets : [];
+    renderPresets();
+    return true;
+  }
+
+  function renderPresets() {
+    previewPresetId = null;
+    hidePreview();
+    presetListEl.textContent = "";
+    presets.forEach(function (preset) {
+      var row = document.createElement("div");
+      row.className = "preset";
+      row.dataset.id = preset.id;
+      row.tabIndex = 0;
+      row.setAttribute("role", "button");
+      row.title = "点击应用 " + preset.name;
+
+      var head = document.createElement("div");
+      head.className = "preset-head";
+      var name = document.createElement("span");
+      name.className = "preset-name";
+      name.textContent = preset.name;
+      head.appendChild(name);
+      if (preset.builtin) {
+        var tag = document.createElement("span");
+        tag.className = "preset-tag";
+        tag.textContent = "内置";
+        head.appendChild(tag);
+      }
+      row.appendChild(head);
+
+      var tools = document.createElement("div");
+      tools.className = "preset-tools";
+      [
+        ["copy", "复制参数", "复制参数到剪贴板"],
+        ["save", "保存到此", "将当前参数保存到此动作组"],
+        ["rename", "重命名", "修改动作组名称"],
+        ["delete", "删除", "删除动作组"]
+      ].forEach(function (spec) {
+        var button = document.createElement("button");
+        button.dataset.act = spec[0];
+        button.textContent = spec[1];
+        button.title = spec[2];
+        if (preset.builtin && spec[0] !== "copy") button.disabled = true;
+        tools.appendChild(button);
+      });
+      row.appendChild(tools);
+
+      row.addEventListener("mouseenter", function () {
+        previewPresetId = preset.id;
+        previewPose(preset.pose);
+      });
+      row.addEventListener("mouseleave", function () {
+        if (previewPresetId === preset.id) {
+          previewPresetId = null;
+          hidePreview();
+        }
+      });
+      row.addEventListener("keydown", function (event) {
+        if (event.target !== row) return;
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          applyPreset(preset.id);
+        }
+      });
+      presetListEl.appendChild(row);
+    });
+  }
+
+  function applyPreset(id) {
+    var preset = findPreset(id);
+    if (!preset) return;
+    previewPresetId = null;
+    hidePreview();
+    setPose(preset.pose, preset.name);
+  }
+
+  function presetRequest(method, id, body, okText) {
+    var url = id ? PRESETS_URL + "/" + encodeURIComponent(id) : PRESETS_URL;
+    var options = { method: method, headers: {} };
+    if (body) {
+      options.headers["Content-Type"] = "application/json";
+      options.body = JSON.stringify(body);
+    }
+    fetch(url, options)
+      .then(function (response) {
+        return response.json().then(function (data) {
+          if (!response.ok) {
+            throw new Error(data.error || ("HTTP " + response.status));
+          }
+          return data;
+        });
+      })
+      .then(function (data) {
+        applyPresetData(data);
+        showNotice(okText);
+      })
+      .catch(function (error) {
+        showNotice("操作失败：" + error.message);
+      });
+  }
+
+  function handlePresetTool(button) {
+    if (button.disabled) return;
+    var row = button.closest(".preset");
+    var preset = row && findPreset(row.dataset.id);
+    if (!preset) return;
+    var action = button.dataset.act;
+    if (preset.builtin && action !== "copy") return;
+    if (action === "copy") {
+      copyText(presetText(preset.pose), "参数已复制");
+    } else if (action === "save") {
+      presetRequest("PUT", preset.id, { pose: state }, "已保存当前参数");
+    } else if (action === "rename") {
+      var name = window.prompt("动作组名称", preset.name);
+      if (name === null) return;
+      name = name.trim();
+      if (!name) {
+        showNotice("名称不能为空");
+        return;
+      }
+      presetRequest("PUT", preset.id, { name: name }, "已重命名");
+    } else if (action === "delete") {
+      if (!window.confirm("删除动作组“" + preset.name + "”？")) return;
+      presetRequest("DELETE", preset.id, null, "已删除");
+    }
+  }
+
+  presetListEl.addEventListener("click", function (event) {
+    var tool = event.target.closest("button[data-act]");
+    if (tool) {
+      handlePresetTool(tool);
       return;
     }
+    var row = event.target.closest(".preset");
+    if (row) applyPreset(row.dataset.id);
+  });
 
-    raycaster.setFromCamera(pointer, camera);
-    var point = new THREE.Vector3();
-    if (!raycaster.ray.intersectPlane(dragPlane, point)) return;
-
-    point.y = Math.max(point.y, 10);
-    targetMarker.position.copy(point);
-    solveIK(point);
-
-    event.preventDefault();
-    event.stopPropagation();
-  }
-
-  function onPointerUp(event) {
-    if (!draggingHandle) return;
-
-    draggingHandle = false;
-    controls.enabled = true;
-    renderer.domElement.style.cursor = "default";
-    targetMarker.visible = false;
-    if (renderer.domElement.hasPointerCapture(event.pointerId)) {
-      renderer.domElement.releasePointerCapture(event.pointerId);
+  document.getElementById("presetAdd").addEventListener("click", function () {
+    var name = window.prompt("新动作组名称", "动作组 " + (presets.length + 1));
+    if (name === null) return;
+    name = name.trim();
+    if (!name) {
+      showNotice("名称不能为空");
+      return;
     }
+    presetRequest("POST", null, { name: name, pose: state }, "已新建动作组");
+  });
 
-    event.preventDefault();
-    event.stopPropagation();
+  function loadPresets() {
+    fetch(PRESETS_URL, { cache: "no-store" })
+      .then(function (response) {
+        if (!response.ok) throw new Error("HTTP " + response.status);
+        return response.json();
+      })
+      .then(applyPresetData)
+      .catch(function () {
+        presetRev = null;
+        presetUpdated = null;
+        presets = [
+          { id: "stand", name: "初始姿态", pose: STAND_POSE, builtin: true },
+          { id: "bent", name: "弯曲姿态", pose: BENT_POSE, builtin: true }
+        ];
+        renderPresets();
+      });
   }
 
-  renderer.domElement.addEventListener("pointerdown", onPointerDown, { capture: true });
-  renderer.domElement.addEventListener("pointermove", onPointerMove, { capture: true });
-  renderer.domElement.addEventListener("pointerup", onPointerUp, { capture: true });
-  renderer.domElement.addEventListener("pointercancel", onPointerUp, { capture: true });
+  // Other pages edit the same list, so refresh it on a timer.
+  function schedulePresetPoll() {
+    if (presetPollTimer) window.clearTimeout(presetPollTimer);
+    presetPollTimer = window.setTimeout(pollPresets, PRESET_POLL_INTERVAL);
+  }
+
+  function pollPresets() {
+    presetPollTimer = null;
+    if (presetPollInFlight) return;
+    presetPollInFlight = true;
+    fetch(PRESETS_URL, { cache: "no-store" })
+      .then(function (response) {
+        if (!response.ok) throw new Error("HTTP " + response.status);
+        return response.json();
+      })
+      .then(applyPresetData)
+      .catch(function () {})
+      .finally(function () {
+        presetPollInFlight = false;
+        schedulePresetPoll();
+      });
+  }
+
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden) pollPresets();
+  });
+
+  // Keyboard control: WASD moves the gripper target in the camera's ground
+  // plane, the arrow keys move it vertically. The target starts at the current
+  // gripper position, so the first press only adds one step.
+  var KEY_STEP = 10;
+  var keyForward = new THREE.Vector3();
+  var keyRight = new THREE.Vector3();
+
+  function cameraGroundAxes() {
+    camera.getWorldDirection(keyForward);
+    keyForward.y = 0;
+    if (keyForward.lengthSq() < 1e-6) keyForward.set(0, 0, -1);
+    keyForward.normalize();
+    keyRight.crossVectors(keyForward, camera.up).normalize();
+  }
+
+  function clampTarget(point) {
+    point.y = THREE.MathUtils.clamp(point.y, 10, BASE_HEIGHT + MAX_REACH);
+    var radius = Math.sqrt(point.x * point.x + point.z * point.z);
+    if (radius > MAX_REACH) {
+      point.x *= MAX_REACH / radius;
+      point.z *= MAX_REACH / radius;
+    }
+  }
+
+  function moveTarget(event) {
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    var key = event.key;
+    var forward = 0;
+    var right = 0;
+    var up = 0;
+    if (key === "w" || key === "W") forward = 1;
+    else if (key === "s" || key === "S") forward = -1;
+    else if (key === "a" || key === "A") right = -1;
+    else if (key === "d" || key === "D") right = 1;
+    else if (key === "ArrowUp") up = 1;
+    else if (key === "ArrowDown") up = -1;
+    else return;
+
+    var tag = event.target && event.target.tagName;
+    if (up !== 0 && (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT")) {
+      return;
+    }
+    if (forward !== 0 || right !== 0) cameraGroundAxes();
+
+    if (!ikTargetPoint) {
+      ikTargetPoint = poseSamples(state)[4].clone();
+    }
+    ikTargetPoint.addScaledVector(keyForward, forward * KEY_STEP);
+    ikTargetPoint.addScaledVector(keyRight, right * KEY_STEP);
+    ikTargetPoint.y += up * KEY_STEP;
+    clampTarget(ikTargetPoint);
+    solveIK(ikTargetPoint);
+    markTouched();
+    event.preventDefault();
+  }
+
+  window.addEventListener("keydown", moveTarget);
 
   window.addEventListener("resize", function () {
     camera.aspect = window.innerWidth / window.innerHeight;
@@ -1065,6 +1403,8 @@
   });
 
   applyState();
+  loadPresets();
+  schedulePresetPoll();
 
   setSyncState("连接中", "");
   fetch(API_URL, { cache: "no-store" })
@@ -1084,7 +1424,7 @@
       }
       if (seq !== null) lastSeq = seq;
       if (updated !== null) lastUpdated = updated;
-      if (!draggingHandle && performance.now() >= localLockUntil) {
+      if (performance.now() >= localLockUntil) {
         var pose = data && data.pose ? data.pose : data;
         var result = applyRemotePose(pose);
         if (result === "unsafe") {

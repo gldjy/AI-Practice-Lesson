@@ -4,3 +4,4 @@ output/
 output.*
 .venv/
 bbox.json
+works/.data/
