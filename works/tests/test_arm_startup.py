@@ -213,6 +213,40 @@ class StartupTests(unittest.TestCase):
             [500, 503, 507, 510, 510, 513, 517, 520, 520, 523, 527, 530],
         )
 
+    def test_fetch_pose_uses_wifi_tolerant_timeout(self):
+        with patch.object(arm_client, "urlopen") as mocked:
+            mocked.side_effect = TimeoutError("timed out")
+            with self.assertRaises(TimeoutError):
+                arm_client.fetch_pose("http://unused")
+        self.assertEqual(mocked.call_args.kwargs["timeout"], 5.0)
+
+    def test_transient_fetch_error_retries_after_short_delay(self):
+        calls = []
+
+        def flaky_pose(url):
+            calls.append(self.clock.now())
+            if len(calls) == 1:
+                raise TimeoutError("timed out")
+            raise KeyboardInterrupt
+
+        self.uart.connect = True
+        self.uart.timeDrop = self.clock.now()
+        args = SimpleNamespace(serial="fake", trace_serial=False, rate=10, rows=4)
+        with (
+            patch.object(protocol, "Uart", return_value=self.uart),
+            patch.object(self.uart, "start"),
+            patch.object(self.uart, "stop"),
+            patch.object(arm_client, "heartbeat"),
+            patch.object(arm_client, "initialize_arm", return_value=DEFAULT_POSE),
+            patch.object(arm_client, "fetch_pose", side_effect=flaky_pose),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            arm_client.run_arm(args, "http://unused", DEFAULT_POSE)
+
+        self.assertEqual(len(calls), 2)
+        self.assertGreaterEqual(calls[1] - calls[0], arm_client.RETRY_DELAY)
+        self.assertLess(calls[1] - calls[0], 1.0)
+
     def test_http_updates_reach_uart_and_interrupt_still_resets(self):
         server = arm_server.ArmServer(("127.0.0.1", 0), arm_server.Handler)
         worker = threading.Thread(target=server.serve_forever, daemon=True)

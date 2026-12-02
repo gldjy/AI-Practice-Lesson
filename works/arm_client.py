@@ -31,7 +31,11 @@ def normalize_base(server, port):
     return f"{scheme}://{parsed.hostname}:{actual_port}"
 
 
-def fetch_pose(base, timeout=2.0):
+FETCH_TIMEOUT = 5.0
+RETRY_DELAY = 0.2
+
+
+def fetch_pose(base, timeout=FETCH_TIMEOUT):
     """Reads and validates the current pose from the server."""
     with urlopen(base + "/api/pose", timeout=timeout) as response:
         if response.status != 200:
@@ -214,16 +218,18 @@ def run_arm(args, base, target_pose):
 
         while True:
             check_uart(uart)
+            started = time.monotonic()
             try:
                 pose = fetch_pose(base)
                 if lost:
                     print("[Info] 服务器已恢复")
                     lost = False
             except Exception as exc:
+                elapsed = time.monotonic() - started
                 if not lost:
-                    print(f"[Warning] 服务器不可用: {exc}")
+                    print(f"[Warning] 服务器不可用 ({elapsed:.1f}s): {exc}")
                     lost = True
-                time.sleep(1.0)
+                time.sleep(RETRY_DELAY)
                 continue
 
             if pose != last:
@@ -257,7 +263,7 @@ def main():
     parser.add_argument("--server", default="127.0.0.1", help="服务器主机或完整地址")
     parser.add_argument("--port", type=int, default=8000, help="服务器未指定端口时使用")
     parser.add_argument("--serial", default="/dev/ttyUSB0", help="机械臂串口")
-    parser.add_argument("--rate", type=float, default=30.0, help="轮询频率 Hz")
+    parser.add_argument("--rate", type=float, default=10.0, help="轮询频率 Hz，默认 10")
     parser.add_argument(
         "--rows",
         type=int,
