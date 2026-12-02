@@ -927,9 +927,10 @@ class Permute(object):
 if __name__ == "__main__":
 
     # 加载模型文件, 需要根据情况修改路径
-    # #### 代码填空开始处 #### #              
-    pose = Tinypose("../../res/models/pedestrianDetection", "../../res/models/poseEstimation")
-    # #### 代码填空结束处 #### #  
+    pose = Tinypose(
+        "/home/aistudio/work/PaddleDetection/best_output_inference/picodet_s_192_lcnet_pedestrian",
+        "/home/aistudio/work/PaddleDetection/best_output_inference/tinypose_128x96"
+    )
 
     # 设置摄像头
     capture = cv2.VideoCapture("/dev/deepCamera")   # 可以设置摄像头
