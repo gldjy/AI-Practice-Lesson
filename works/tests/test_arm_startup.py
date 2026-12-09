@@ -19,7 +19,7 @@ import arm_client
 import arm_server
 import arm_test
 import uart as protocol
-from arm_params import DEFAULT_POSE
+from arm_params import DEFAULT_POSE, VENDOR_STAND
 
 
 def frame(address, payload=b""):
@@ -109,6 +109,21 @@ class StartupTests(unittest.TestCase):
         self.assertTrue(self.uart.connect)
         self.assertEqual(self.uart.sensors.errorCode, 1)
 
+    def test_board_fault_stops_commands(self):
+        self.feed(frame(0x01, struct.pack("<H", 1 << 10)))
+        self.assertTrue(self.uart.connect)
+        with self.assertRaisesRegex(RuntimeError, "板间通信故障"):
+            arm_client.check_uart(self.uart)
+
+    def test_vendor_stand_constant_matches_the_vendor_group(self):
+        self.assertEqual(arm_client.vendor_stand_pose(self.uart), VENDOR_STAND)
+
+    def test_startup_distance_uses_the_vendor_stand(self):
+        # The client always reaches the vendor stand first, so that pose is the
+        # reference for how far the startup move goes.
+        self.assertEqual(arm_client.large_deltas(VENDOR_STAND), {})
+        self.assertIn(2, arm_client.large_deltas(DEFAULT_POSE))
+
     def test_startup_wire_sequence_and_complete_safe_stand(self):
         stand = arm_client.initialize_arm(self.uart)
         arm_client.apply_pose(self.uart, DEFAULT_POSE, stand)
@@ -191,7 +206,7 @@ class StartupTests(unittest.TestCase):
                 raise KeyboardInterrupt from None
 
         args = SimpleNamespace(
-            serial="fake", trace_serial=False, rate=30, rows=2, resync=0
+            serial="fake", trace_serial=False, rate=30, resync=0
         )
         with (
             patch.object(protocol, "Uart", return_value=self.uart),
@@ -227,7 +242,7 @@ class StartupTests(unittest.TestCase):
                 raise KeyboardInterrupt from None
 
         args = SimpleNamespace(
-            serial="fake", trace_serial=False, rate=30, rows=2, resync=0
+            serial="fake", trace_serial=False, rate=30, resync=0
         )
         with (
             patch.object(protocol, "Uart", return_value=self.uart),
@@ -271,7 +286,7 @@ class StartupTests(unittest.TestCase):
             return target
 
         args = SimpleNamespace(
-            serial="fake", trace_serial=False, rate=10, rows=2, resync=3.0
+            serial="fake", trace_serial=False, rate=10, resync=3.0
         )
         with (
             patch.object(protocol, "Uart", return_value=self.uart),
@@ -310,7 +325,7 @@ class StartupTests(unittest.TestCase):
             return target
 
         args = SimpleNamespace(
-            serial="fake", trace_serial=False, rate=10, rows=2, resync=3.0
+            serial="fake", trace_serial=False, rate=10, resync=3.0
         )
         with (
             patch.object(protocol, "Uart", return_value=self.uart),
@@ -345,7 +360,7 @@ class StartupTests(unittest.TestCase):
         self.uart.connect = True
         self.uart.timeDrop = self.clock.now()
         args = SimpleNamespace(
-            serial="fake", trace_serial=False, rate=10, rows=2, resync=0
+            serial="fake", trace_serial=False, rate=10, resync=0
         )
         with (
             patch.object(protocol, "Uart", return_value=self.uart),
@@ -390,7 +405,7 @@ class StartupTests(unittest.TestCase):
             return fetch(url)
 
         args = SimpleNamespace(
-            serial="fake", trace_serial=False, rate=30, rows=2, resync=0
+            serial="fake", trace_serial=False, rate=30, resync=0
         )
         try:
             with (
@@ -487,7 +502,7 @@ class StartupTests(unittest.TestCase):
 
     def test_startup_failure_closes_without_reset_commands(self):
         args = SimpleNamespace(
-            serial="fake", trace_serial=False, rate=30, rows=2, resync=0
+            serial="fake", trace_serial=False, rate=30, resync=0
         )
         with (
             patch.object(protocol, "Uart", return_value=self.uart),
@@ -517,12 +532,12 @@ class StartupTests(unittest.TestCase):
 
 
 class BuildRowsTests(unittest.TestCase):
-    def test_short_move_uses_the_requested_rows(self):
+    def test_short_move_uses_two_rows(self):
         previous = dict(DEFAULT_POSE)
         target = dict(DEFAULT_POSE)
         target[1] = previous[1] + 10
-        group = arm_client.build_rows(previous, target, 4)
-        self.assertEqual(len(group), 4)
+        group = arm_client.build_rows(previous, target)
+        self.assertEqual(len(group), 2)
         self.assertEqual(
             group[0][:6], tuple(previous[joint] for joint in range(1, 7))
         )
@@ -534,19 +549,24 @@ class BuildRowsTests(unittest.TestCase):
         previous = dict(DEFAULT_POSE)
         target = dict(DEFAULT_POSE)
         target[4] = 860
-        group = arm_client.build_rows(previous, target, 2)
-        steps = [abs(later[4] - earlier[4]) for earlier, later in zip(group, group[1:])]
+        group = arm_client.build_rows(previous, target)
+        steps = [abs(later[3] - earlier[3]) for earlier, later in zip(group, group[1:])]
+        self.assertEqual(len(group), 10)
         self.assertTrue(all(step <= arm_client.MAX_STEP for step in steps))
         self.assertEqual(
             group[-1][:6], tuple(target[joint] for joint in range(1, 7))
         )
 
-    def test_row_count_is_capped(self):
+    def test_row_cap_can_exceed_the_target_step(self):
         previous = dict(DEFAULT_POSE)
         target = dict(DEFAULT_POSE)
         target[6] = 860
-        group = arm_client.build_rows(previous, target, 6)
+        group = arm_client.build_rows(previous, target)
+        steps = [abs(later[5] - earlier[5]) for earlier, later in zip(group, group[1:])]
         self.assertEqual(len(group), arm_client.MAX_ROWS)
+        # The controller takes ten rows, so a longer move has to take bigger
+        # steps. MAX_STEP is a target, not a guarantee.
+        self.assertGreater(max(steps), arm_client.MAX_STEP)
         self.assertEqual(
             group[-1][:6], tuple(target[joint] for joint in range(1, 7))
         )

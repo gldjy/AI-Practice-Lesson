@@ -18,6 +18,11 @@ JOINTS = [
 LIMITS = {item["id"]: (item["min"], item["max"]) for item in JOINTS}
 DEFAULT_POSE = {item["id"]: item["initial"] for item in JOINTS}
 
+# The final angles of the vendor stand action group (uart.RobotArm.actionStand).
+# The client always establishes this pose before applying the server pose, so
+# the startup distance check measures against it.
+VENDOR_STAND = {1: 500, 2: 125, 3: 500, 4: 500, 5: 500, 6: 490}
+
 
 def normalize_pose(raw):
     """Validates and normalizes a complete {joint: angle} mapping."""

@@ -301,9 +301,6 @@
     { id: 6, name: "底座", min: 140, max: 860, initial: 490, hint: "增大逆时针，500 与传送带平行" }
   ];
 
-  var STAND_POSE = { 1: 575, 2: 500, 3: 500, 4: 508, 5: 508, 6: 490 };
-  var BENT_POSE = { 1: 500, 2: 145, 3: 120, 4: 860, 5: 650, 6: 500 };
-
   // Degrees per protocol unit. 0~1000 maps to 0~240 degrees.
   var UNIT = 0.24;
   var D = Math.PI / 180;
@@ -1330,10 +1327,8 @@
       .catch(function () {
         presetRev = null;
         presetUpdated = null;
-        presets = [
-          { id: "stand", name: "初始姿态", pose: STAND_POSE, builtin: true },
-          { id: "bent", name: "弯曲姿态", pose: BENT_POSE, builtin: true }
-        ];
+        // The server owns the preset list; nothing local can stand in for it.
+        presets = [];
         renderPresets();
       });
   }

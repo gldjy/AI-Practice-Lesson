@@ -22,7 +22,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
-from arm_params import DEFAULT_POSE, JOINTS, format_pose, normalize_pose
+from arm_params import DEFAULT_POSE, format_pose, normalize_pose
 
 WORKS_DIR = Path(__file__).resolve().parent
 API_PATH = "/api/pose"
@@ -316,9 +316,6 @@ class Handler(SimpleHTTPRequestHandler):
             return
         if path == PRESETS_PATH:
             self.send_json(get_presets().payload())
-            return
-        if path == "/api/joints":
-            self.send_json({"joints": JOINTS})
             return
         if path in ("/", "/arm_model.html"):
             self.path = "/arm_model.html"

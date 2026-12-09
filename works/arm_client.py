@@ -16,7 +16,7 @@ import time
 from urllib.parse import urlparse
 from urllib.request import urlopen
 
-from arm_params import DEFAULT_POSE, format_pose, normalize_pose
+from arm_params import VENDOR_STAND, format_pose, normalize_pose
 
 
 def normalize_base(server, port):
@@ -77,10 +77,12 @@ def check_uart(uart, require_connection=True):
     uart.comStatusCheck()
     if require_connection and not uart.connect:
         raise ConnectionError("下位机通信超时，停止发送机械臂动作")
+    if uart.sensors.errorCode & (1 << 10):
+        raise RuntimeError(f"下位机报告板间通信故障: 0x{uart.sensors.errorCode:04X}")
 
 
 MAX_ROWS = 10  # setArmActions accepts ten rows.
-MAX_STEP = 40  # Keeps each interpolated row near the poses the page checked.
+MAX_STEP = 40  # Target step per row; the row cap can force a larger one.
 SERVO_STEP = 15  # Keeps every single-servo command close to a checked pose.
 SERVO_INTERVAL = 0.06  # Leaves the servos time to start moving between commands.
 BUSY_DELAY = 0.05  # Re-check delay while an action group is still running.
@@ -95,14 +97,15 @@ def changed_joints(pose, previous):
     ]
 
 
-def build_rows(previous, pose, rows):
+def build_rows(previous, pose):
     """Builds a multi-row action group that walks from previous to pose."""
     if previous is None:
         previous = pose
     deltas = {joint: pose[joint] - previous[joint] for joint in range(1, 7)}
     largest = max(abs(delta) for delta in deltas.values())
     steps = max(1, (largest + MAX_STEP - 1) // MAX_STEP)
-    count = max(2, min(MAX_ROWS, max(rows, steps + 1)))
+    # Two rows are the minimum; the controller takes at most ten.
+    count = min(MAX_ROWS, steps + 1)
     group = []
     for index in range(count):
         group.append(
@@ -126,7 +129,7 @@ def move_joint(uart, joint, start, end):
     return steps
 
 
-def apply_pose(uart, pose, previous=None, rows=2):
+def apply_pose(uart, pose, previous=None):
     """Sends a changed pose while touching as few servos as possible."""
     changed = changed_joints(pose, previous)
     if not changed:
@@ -145,7 +148,7 @@ def apply_pose(uart, pose, previous=None, rows=2):
     # The controller slows down when it receives a stream of separate one-row
     # actions. A multi-row group keeps the motion continuous, and the extra
     # rows also carry the path between two targets.
-    group = build_rows(previous, pose, rows)
+    group = build_rows(previous, pose)
     uart.setArmActions(group)
     print(
         f"[Apply] {format_pose(pose)}  changed={changed} rows={len(group)} wait=0",
@@ -202,11 +205,11 @@ STARTUP_DELTA = 100
 
 
 def large_deltas(pose):
-    """Returns joints that are far from the safe stand pose."""
+    """Returns joints that are far from the vendor stand pose."""
     return {
-        joint: pose[joint] - DEFAULT_POSE[joint]
+        joint: pose[joint] - VENDOR_STAND[joint]
         for joint in sorted(pose)
-        if abs(pose[joint] - DEFAULT_POSE[joint]) >= STARTUP_DELTA
+        if abs(pose[joint] - VENDOR_STAND[joint]) >= STARTUP_DELTA
     }
 
 
@@ -283,7 +286,7 @@ def run_arm(args, base, target_pose):
             if pose != last:
                 # Each group is paced by the serial writes inside
                 # setArmActions, so the poll rate only sets the idle cadence.
-                changed = apply_pose(uart, pose, last, args.rows)
+                changed = apply_pose(uart, pose, last)
                 last = pose
                 last_change = time.monotonic()
                 # A group already re-asserts every joint; only a single-servo
@@ -325,12 +328,6 @@ def main():
     parser.add_argument("--serial", default="/dev/ttyUSB0", help="机械臂串口")
     parser.add_argument("--rate", type=float, default=10.0, help="轮询频率 Hz，默认 10")
     parser.add_argument(
-        "--rows",
-        type=int,
-        default=2,
-        help=f"多关节动作组的插值行数 2~{MAX_ROWS}，行数越多轨迹越细",
-    )
-    parser.add_argument(
         "--resync",
         type=float,
         default=3.0,
@@ -344,8 +341,6 @@ def main():
 
     if args.rate <= 0:
         parser.error("--rate 必须大于 0")
-    if not 2 <= args.rows <= MAX_ROWS:
-        parser.error(f"--rows 必须在 2~{MAX_ROWS} 之间")
     if args.resync < 0:
         parser.error("--resync 不能小于 0")
 
@@ -368,8 +363,8 @@ def main():
             f"{joint}号 {delta:+d} ({abs(delta) * 0.24:.0f}°)"
             for joint, delta in deltas.items()
         )
-        print(f"[Warning] 初始姿态与安全 stand 差异较大: {detail}")
-        print("[Warning] 这里假设机械臂当前在 stand，直接应用可能撞到箱子或拉紧线缆。")
+        print(f"[Warning] 目标姿态与厂家 stand 差异较大: {detail}")
+        print("[Warning] client 会先执行厂家 stand，再直接应用这个姿态，中途可能撞到线缆或箱子。")
 
     if args.dry_run:
         print("[Info] dry-run，不打开串口")
@@ -381,7 +376,7 @@ def main():
 
     if deltas and not args.force_start:
         print("[Error] 远姿态启动需要 --force-start，--yes 不会跳过保护。")
-        print("[Error] 请先在网页点“初始姿态”或重启 server；确需强制启动时加 --force-start。")
+        print("[Error] 该姿态离厂家 stand 较远，确认夹具、线缆和周围空间后再加 --force-start。")
         return 1
 
     if not args.yes:

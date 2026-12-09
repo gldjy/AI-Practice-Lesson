@@ -229,7 +229,6 @@ class Uart:
         self.baudRate = 115200  # 波特率
         self.serial = None  # 初始化串口对象
         self.thread = None  # 串口线程
-        self.threadHeart = None  # 串口线程心跳
         self.running = False  # 串口是否运行
         self.recStart = False  # 数据接收开始标志
         self.recIndex = 0  # 接收序列号
@@ -268,15 +267,6 @@ class Uart:
         print("[Info] uart receive thread start!")
         self.thread.start()
 
-    def startHeart(self):
-        """
-        开启串口心跳子线程
-        """
-        # 创建子线程并启动
-        self.threadHeart = threading.Thread(target=self.heartThread)
-        print("[Info] uartHeart receive thread start!")
-        self.threadHeart.start()
-
     def stop(self, signum, frame):
         """
         停止进程
@@ -296,8 +286,6 @@ class Uart:
             self.running = False
         if self.thread:
             self.thread.join(timeout=1.5)
-        if self.threadHeart:
-            self.threadHeart.join(timeout=1.5)
         with self._tx_lock:
             if self.serial:
                 self.serial.close()
@@ -315,16 +303,6 @@ class Uart:
         except Exception as exc:
             if self.running:
                 self.io_error = exc
-
-    def heartThread(self):
-        """
-        串口心跳发送多线程
-        """
-        time.sleep(0.5)
-        # 判断串口是否运行
-        while self.running:
-            self.transmitSysHeart()
-            time.sleep(0.2)
 
     def receiveHandle(self, data):
         """
@@ -736,7 +714,6 @@ class Uart:
                     + struct.pack("<H", actions[i][6])
                 )
                 self.transmitFrame(USB_ADDR_ARM_ACTIONS, stream)
-                time.sleep(0.03)  # Delay 30ms防止下位机数据解析错误
                 self.robotArm.timeStart = (
                     time.time()
                 )  # 记录动作组开始的系统时间: s(float)
