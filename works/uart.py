@@ -238,6 +238,7 @@ class Uart:
         self.recBuff = [0] * USB_FRAME_LENMAX  # 临时接收数据区
         self.timeHart = None  # Sends the first heartbeat immediately.
         self._tx_lock = threading.Lock()
+        self._group_lock = threading.Lock()
         self._heart_lock = threading.Lock()
         self._next_tx = 0.0
         self.io_error = None
@@ -687,6 +688,13 @@ class Uart:
         设置机械臂的动作组(最多10组动作)
         actions: 动作组(0~1000表示0~240°)
         """
+        # The whole group holds the lock so a heartbeat cannot land between
+        # its rows and be parsed as an action row.
+        with self._group_lock:
+            self._sendActions(actions)
+
+    def _sendActions(self, actions):
+        """Sends an action group; the caller must hold the group lock."""
         self.robotArm.timeSpent = 0  # 动作组累计耗时: ms
         for i in range(len(actions)):
             if len(actions[i]) > 6:
@@ -879,11 +887,12 @@ class Uart:
         """
         发送系统心跳(下位机掉线检测时间5s, 掉线后不主动上传数据)
         """
-        with self._heart_lock:
-            thisTime = time.monotonic()
-            if self.timeHart is None or thisTime - self.timeHart >= 1:
-                self.transmitFrame(USB_ADDR_HEART, None)
-                self.timeHart = time.monotonic()
+        with self._group_lock:
+            with self._heart_lock:
+                thisTime = time.monotonic()
+                if self.timeHart is None or thisTime - self.timeHart >= 1:
+                    self.transmitFrame(USB_ADDR_HEART, None)
+                    self.timeHart = time.monotonic()
 
     def comStatusCheck(self):
         """

@@ -114,7 +114,7 @@ class StartupTests(unittest.TestCase):
         arm_client.apply_pose(self.uart, DEFAULT_POSE, stand)
         writes = self.serial.writes
         self.assertEqual(
-            [data[1] for _, data in writes], [0x37, 0x1B, 0x1A, 0x1A, 0x1A]
+            [data[1] for _, data in writes], [0x37, 0x1B, 0x1A, 0x1B, 0x1B]
         )
         self.assertGreaterEqual(writes[1][0] - writes[0][0], 1.0)
         self.assertGreaterEqual(writes[2][0] - writes[1][0] + 1e-9, 0.3)
@@ -124,16 +124,16 @@ class StartupTests(unittest.TestCase):
             writes[2][1],
             frame(0x1A, struct.pack("<B7H", 1, 500, 125, 500, 500, 500, 490, 0)) + b"\0",
         )
+        # Only the shoulder differs between vendor stand and the server pose,
+        # so the correction touches servo 2 alone.
         self.assertEqual(
-            writes[3][1],
-            frame(0x1A, struct.pack("<B7H", 1, 500, 125, 500, 500, 500, 490, 0)) + b"\0",
+            writes[3][1], frame(0x1B, struct.pack("<BH", 2, 135)) + b"\0"
         )
         self.assertEqual(
-            writes[4][1],
-            frame(0x1A, struct.pack("<B7H", 2, 500, 145, 500, 500, 500, 490, 0)) + b"\0",
+            writes[4][1], frame(0x1B, struct.pack("<BH", 2, 145)) + b"\0"
         )
 
-    def test_single_joint_updates_end_at_the_target(self):
+    def test_single_joint_updates_use_bounded_servo_commands(self):
         for angle in (520, 640):
             with self.subTest(angle=angle):
                 self.uart.transmitSysHeart()
@@ -142,16 +142,20 @@ class StartupTests(unittest.TestCase):
                 start = len(self.serial.writes)
                 changed = arm_client.apply_pose(self.uart, target, DEFAULT_POSE)
                 self.assertEqual(changed, [1])
-                frames = [
-                    struct.unpack("<B7H", data[3:-2])
-                    for _, data in self.serial.writes[start:]
-                    if data[1] == 0x1A
+                writes = self.serial.writes[start:]
+                self.assertFalse(any(data[1] == 0x1A for _, data in writes))
+                servos = [
+                    struct.unpack("<BH", data[3:-2])
+                    for _, data in writes
+                    if data[1] == 0x1B
                 ]
-                self.assertEqual(
-                    [row[0] for row in frames], list(range(1, len(frames) + 1))
-                )
-                self.assertEqual(frames[0][1], 500)
-                self.assertEqual(frames[-1][1], angle)
+                self.assertTrue(all(joint == 1 for joint, _ in servos))
+                self.assertEqual(servos[-1][1], angle)
+                steps = [
+                    abs(later[1] - earlier[1])
+                    for earlier, later in zip([(1, 500)] + servos, servos)
+                ]
+                self.assertTrue(all(step <= arm_client.SERVO_STEP for step in steps))
 
     def test_multi_joint_group_ends_with_zero_on_both_rows(self):
         self.uart.transmitSysHeart()
@@ -172,7 +176,7 @@ class StartupTests(unittest.TestCase):
         self.assertEqual(arm_client.apply_pose(self.uart, DEFAULT_POSE, DEFAULT_POSE), [])
         self.assertEqual(self.serial.writes, [])
 
-    def test_live_updates_send_interpolated_groups(self):
+    def test_live_single_joint_updates_use_servo_commands(self):
         poses = []
         for angle in (510, 520, 530):
             pose = dict(DEFAULT_POSE)
@@ -188,7 +192,45 @@ class StartupTests(unittest.TestCase):
             except StopIteration:
                 raise KeyboardInterrupt from None
 
-        args = SimpleNamespace(serial="fake", trace_serial=False, rate=30, rows=4)
+        args = SimpleNamespace(
+            serial="fake", trace_serial=False, rate=30, rows=2, resync=0
+        )
+        with (
+            patch.object(protocol, "Uart", return_value=self.uart),
+            patch.object(self.uart, "start"),
+            patch.object(self.uart, "stop"),
+            patch.object(arm_client, "heartbeat"),
+            patch.object(arm_client, "initialize_arm", return_value=DEFAULT_POSE),
+            patch.object(arm_client, "fetch_pose", side_effect=next_pose),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            arm_client.run_arm(args, "http://unused", DEFAULT_POSE)
+
+        servos = [
+            struct.unpack("<BH", data[3:-2])
+            for _, data in self.serial.writes
+            if data[1] == 0x1B
+        ]
+        self.assertEqual(servos, [(1, 510), (1, 520), (1, 530)])
+
+    def test_busy_controller_waits_before_the_next_group(self):
+        first = dict(DEFAULT_POSE)
+        first.update({3: 480, 4: 520})
+        second = dict(first)
+        second.update({3: 460, 4: 540})
+        poses = iter([first, second])
+        self.uart.connect = True
+        self.uart.timeDrop = self.clock.now()
+
+        def next_pose(url):
+            try:
+                return next(poses)
+            except StopIteration:
+                raise KeyboardInterrupt from None
+
+        args = SimpleNamespace(
+            serial="fake", trace_serial=False, rate=30, rows=2, resync=0
+        )
         with (
             patch.object(protocol, "Uart", return_value=self.uart),
             patch.object(self.uart, "start"),
@@ -205,13 +247,86 @@ class StartupTests(unittest.TestCase):
             for _, data in self.serial.writes
             if data[1] == 0x1A
         ]
-        # Every live target becomes one four-row group that walks from the
-        # previous target to the new one.
-        self.assertEqual([row[0] for row in rows], [1, 2, 3, 4] * 3)
+        self.assertEqual(len(rows), 4)
         self.assertEqual(
-            [row[1] for row in rows],
-            [500, 503, 507, 510, 510, 513, 517, 520, 520, 523, 527, 530],
+            [row[1:] for row in rows],
+            [
+                (500, 145, 500, 500, 500, 490, 0),
+                (500, 145, 480, 520, 500, 490, 0),
+                (500, 145, 480, 520, 500, 490, 0),
+                (500, 145, 460, 540, 500, 490, 0),
+            ],
         )
+
+    def test_stable_pose_resyncs_each_joint_once(self):
+        target = dict(DEFAULT_POSE)
+        target[1] = 520
+        calls = 0
+        self.uart.connect = True
+        self.uart.timeDrop = self.clock.now()
+
+        def stable_pose(url):
+            nonlocal calls
+            calls += 1
+            if calls > 60:
+                raise KeyboardInterrupt
+            return target
+
+        args = SimpleNamespace(
+            serial="fake", trace_serial=False, rate=10, rows=2, resync=3.0
+        )
+        with (
+            patch.object(protocol, "Uart", return_value=self.uart),
+            patch.object(self.uart, "start"),
+            patch.object(self.uart, "stop"),
+            patch.object(arm_client, "heartbeat"),
+            patch.object(arm_client, "initialize_arm", return_value=DEFAULT_POSE),
+            patch.object(arm_client, "fetch_pose", side_effect=stable_pose),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            arm_client.run_arm(args, "http://unused", DEFAULT_POSE)
+
+        servos = [
+            struct.unpack("<BH", data[3:-2])
+            for _, data in self.serial.writes
+            if data[1] == 0x1B
+        ]
+        self.assertEqual(servos[:2], [(1, 510), (1, 520)])
+        self.assertEqual(
+            servos[2:],
+            [(1, 520), (2, 145), (3, 500), (4, 500), (5, 500), (6, 490)],
+        )
+
+    def test_multi_joint_group_does_not_need_a_resync(self):
+        target = dict(DEFAULT_POSE)
+        target.update({3: 480, 4: 520})
+        calls = 0
+        self.uart.connect = True
+        self.uart.timeDrop = self.clock.now()
+
+        def stable_pose(url):
+            nonlocal calls
+            calls += 1
+            if calls > 35:
+                raise KeyboardInterrupt
+            return target
+
+        args = SimpleNamespace(
+            serial="fake", trace_serial=False, rate=10, rows=2, resync=3.0
+        )
+        with (
+            patch.object(protocol, "Uart", return_value=self.uart),
+            patch.object(self.uart, "start"),
+            patch.object(self.uart, "stop"),
+            patch.object(arm_client, "heartbeat"),
+            patch.object(arm_client, "initialize_arm", return_value=DEFAULT_POSE),
+            patch.object(arm_client, "fetch_pose", side_effect=stable_pose),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            arm_client.run_arm(args, "http://unused", DEFAULT_POSE)
+
+        servos = [data for _, data in self.serial.writes if data[1] == 0x1B]
+        self.assertEqual(servos, [])
 
     def test_fetch_pose_uses_wifi_tolerant_timeout(self):
         with patch.object(arm_client, "urlopen") as mocked:
@@ -231,7 +346,9 @@ class StartupTests(unittest.TestCase):
 
         self.uart.connect = True
         self.uart.timeDrop = self.clock.now()
-        args = SimpleNamespace(serial="fake", trace_serial=False, rate=10, rows=4)
+        args = SimpleNamespace(
+            serial="fake", trace_serial=False, rate=10, rows=2, resync=0
+        )
         with (
             patch.object(protocol, "Uart", return_value=self.uart),
             patch.object(self.uart, "start"),
@@ -274,7 +391,9 @@ class StartupTests(unittest.TestCase):
                 self.assertEqual(response.status, 200)
             return fetch(url)
 
-        args = SimpleNamespace(serial="fake", trace_serial=False, rate=30, rows=4)
+        args = SimpleNamespace(
+            serial="fake", trace_serial=False, rate=30, rows=2, resync=0
+        )
         try:
             with (
                 patch.object(arm_server, "STATE", arm_server.PoseState(DEFAULT_POSE)),
@@ -292,36 +411,20 @@ class StartupTests(unittest.TestCase):
 
         actions = [data for _, data in self.serial.writes if data[1] == 0x1A]
         rows = [struct.unpack("<B7H", data[3:-2]) for data in actions]
-        self.assertEqual(len(actions), 13)
-        self.assertEqual(
-            [row[0] for row in rows],
-            [1, 1, 2, 1, 2, 3, 4, 1, 2, 3, 4, 1, 2],
-        )
+        self.assertEqual(len(actions), 5)
         self.assertEqual(
             [row[1:] for row in rows[1:3]],
             [
-                (500, 125, 500, 500, 500, 490, 0),
-                (500, 145, 500, 500, 500, 490, 0),
-            ],
-        )
-        self.assertEqual(
-            [row[1:] for row in rows[3:7]],
-            [
-                (500, 145, 500, 500, 500, 490, 0),
-                (507, 145, 500, 500, 500, 490, 0),
-                (513, 145, 500, 500, 500, 490, 0),
                 (520, 145, 500, 500, 500, 490, 0),
-            ],
-        )
-        self.assertEqual(
-            [row[1:] for row in rows[7:11]],
-            [
-                (520, 145, 500, 500, 500, 490, 0),
-                (520, 145, 493, 507, 500, 490, 0),
-                (520, 145, 487, 513, 500, 490, 0),
                 (520, 145, 480, 520, 500, 490, 0),
             ],
         )
+        servos = [
+            struct.unpack("<BH", data[3:-2])
+            for _, data in self.serial.writes
+            if data[1] == 0x1B and len(data[3:-2]) == 3
+        ]
+        self.assertEqual(servos, [(2, 135), (2, 145), (1, 510), (1, 520)])
         self.assertEqual(
             actions[-2],
             frame(0x1A, struct.pack("<B7H", 1, 665, 125, 500, 500, 400, 490, 1000))
@@ -380,7 +483,9 @@ class StartupTests(unittest.TestCase):
         self.assertEqual(self.serial.writes, [])
 
     def test_startup_failure_closes_without_reset_commands(self):
-        args = SimpleNamespace(serial="fake", trace_serial=False, rate=30, rows=4)
+        args = SimpleNamespace(
+            serial="fake", trace_serial=False, rate=30, rows=2, resync=0
+        )
         with (
             patch.object(protocol, "Uart", return_value=self.uart),
             patch.object(self.uart, "start"),
@@ -484,6 +589,44 @@ class ConcurrentWriteTests(unittest.TestCase):
             self.assertFalse(thread.is_alive())
         self.assertEqual(errors, [])
         self.assertEqual(maximum, 1)
+
+    def test_heartbeat_waits_for_the_whole_action_group(self):
+        uart = protocol.Uart("fake")
+        uart.running = True
+        blocked = threading.Event()
+        release = threading.Event()
+        first_write = threading.Event()
+        addresses = []
+
+        def write(data):
+            if data[1] == protocol.USB_ADDR_ARM_ACTIONS[0] and not first_write.is_set():
+                first_write.set()
+                blocked.set()
+                release.wait(timeout=2)
+            addresses.append(data[1])
+            return len(data)
+
+        uart.serial = SimpleNamespace(write=write)
+        group = (
+            (500, 145, 500, 500, 500, 490, 0),
+            (520, 145, 500, 500, 500, 490, 0),
+        )
+        sender = threading.Thread(target=uart.setArmActions, args=(group,))
+        sender.start()
+        self.assertTrue(blocked.wait(timeout=2))
+        heartbeat = threading.Thread(target=uart.transmitSysHeart)
+        heartbeat.start()
+        time.sleep(0.05)
+        self.assertEqual(addresses, [])
+        release.set()
+        sender.join(timeout=2)
+        heartbeat.join(timeout=2)
+        self.assertFalse(sender.is_alive())
+        self.assertFalse(heartbeat.is_alive())
+        self.assertEqual(
+            addresses,
+            [protocol.USB_ADDR_ARM_ACTIONS[0], protocol.USB_ADDR_ARM_ACTIONS[0], 0x37],
+        )
 
 
 if __name__ == "__main__":

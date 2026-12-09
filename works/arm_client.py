@@ -81,6 +81,18 @@ def check_uart(uart, require_connection=True):
 
 MAX_ROWS = 10  # setArmActions accepts ten rows.
 MAX_STEP = 40  # Keeps each interpolated row near the poses the page checked.
+SERVO_STEP = 15  # Keeps every single-servo command close to a checked pose.
+SERVO_INTERVAL = 0.06  # Leaves the servos time to start moving between commands.
+BUSY_DELAY = 0.05  # Re-check delay while an action group is still running.
+
+
+def changed_joints(pose, previous):
+    """Returns the joints whose target differs from the previous target."""
+    return [
+        joint
+        for joint in sorted(pose)
+        if previous is None or pose[joint] != previous.get(joint)
+    ]
 
 
 def build_rows(previous, pose, rows):
@@ -103,25 +115,54 @@ def build_rows(previous, pose, rows):
     return tuple(group)
 
 
+def move_joint(uart, joint, start, end):
+    """Walks one joint to its target with bounded single-servo commands."""
+    delta = end - start
+    steps = max(1, (abs(delta) + SERVO_STEP - 1) // SERVO_STEP)
+    for index in range(1, steps + 1):
+        uart.setArmAngle(joint, start + round(delta * index / steps))
+        if index < steps:
+            time.sleep(SERVO_INTERVAL)
+    return steps
+
+
 def apply_pose(uart, pose, previous=None, rows=2):
-    """Sends a changed pose as one multi-row action group."""
-    changed = [
-        joint
-        for joint in sorted(pose)
-        if previous is None or pose[joint] != previous.get(joint)
-    ]
-    if changed:
-        check_uart(uart)
-        # The controller slows down when it receives a stream of separate
-        # one-row actions. A multi-row group keeps the motion continuous, and
-        # the extra rows also carry the path between two targets.
-        group = build_rows(previous, pose, rows)
-        uart.setArmActions(group)
+    """Sends a changed pose while touching as few servos as possible."""
+    changed = changed_joints(pose, previous)
+    if not changed:
+        return changed
+    check_uart(uart)
+    if len(changed) == 1:
+        # Other servos keep their last target, so drift there cannot turn
+        # into a jump when a single slider moves.
+        joint = changed[0]
+        steps = move_joint(uart, joint, previous[joint], pose[joint])
         print(
-            f"[Apply] {format_pose(pose)}  changed={changed}  rows={len(group)} wait=0",
+            f"[Apply] {format_pose(pose)}  changed={changed} servo={joint} steps={steps}",
             flush=True,
         )
+        return changed
+    # The controller slows down when it receives a stream of separate one-row
+    # actions. A multi-row group keeps the motion continuous, and the extra
+    # rows also carry the path between two targets.
+    group = build_rows(previous, pose, rows)
+    uart.setArmActions(group)
+    print(
+        f"[Apply] {format_pose(pose)}  changed={changed} rows={len(group)} wait=0",
+        flush=True,
+    )
     return changed
+
+
+def resync_pose(uart, pose):
+    """Repeats every joint once so drift left by other tools is corrected."""
+    check_uart(uart)
+    joints = sorted(pose)
+    for index, joint in enumerate(joints):
+        uart.setArmAngle(joint, pose[joint])
+        if index < len(joints) - 1:
+            time.sleep(SERVO_INTERVAL)
+    print(f"[Resync] {format_pose(pose)}", flush=True)
 
 
 def vendor_stand_pose(uart):
@@ -214,10 +255,17 @@ def run_arm(args, base, target_pose):
         reset_on_exit = True
         lost = False
         delay = 1.0 / args.rate
+        last_change = time.monotonic()
+        pending_resync = False
         print(f"[Info] 等待网页姿态更新: {base}/api/pose", flush=True)
 
         while True:
             check_uart(uart)
+            if uart.getArmActionsBusy():
+                # Wait for the running group; the server keeps the newest
+                # pose, so polling again now would only waste requests.
+                time.sleep(BUSY_DELAY)
+                continue
             started = time.monotonic()
             try:
                 pose = fetch_pose(base)
@@ -235,8 +283,20 @@ def run_arm(args, base, target_pose):
             if pose != last:
                 # Each group is paced by the serial writes inside
                 # setArmActions, so the poll rate only sets the idle cadence.
-                apply_pose(uart, pose, last, args.rows)
+                changed = apply_pose(uart, pose, last, args.rows)
                 last = pose
+                last_change = time.monotonic()
+                # A group already re-asserts every joint; only a single-servo
+                # edit leaves the other joints untouched.
+                pending_resync = len(changed) == 1
+            elif (
+                args.resync > 0
+                and pending_resync
+                and time.monotonic() - last_change >= args.resync
+            ):
+                resync_pose(uart, pose)
+                last_change = time.monotonic()
+                pending_resync = False
             time.sleep(delay)
     except Exception as exc:
         reset_on_exit = False
@@ -267,8 +327,14 @@ def main():
     parser.add_argument(
         "--rows",
         type=int,
-        default=4,
-        help=f"每组动作的插值行数 2~{MAX_ROWS}，行数越多轨迹越细",
+        default=2,
+        help=f"多关节动作组的插值行数 2~{MAX_ROWS}，行数越多轨迹越细",
+    )
+    parser.add_argument(
+        "--resync",
+        type=float,
+        default=3.0,
+        help="姿态稳定多少秒后补发一次全关节指令，0 关闭",
     )
     parser.add_argument("--dry-run", action="store_true", help="不打开串口，只打印姿态")
     parser.add_argument("--yes", action="store_true", help="跳过启动确认")
@@ -280,6 +346,8 @@ def main():
         parser.error("--rate 必须大于 0")
     if not 2 <= args.rows <= MAX_ROWS:
         parser.error(f"--rows 必须在 2~{MAX_ROWS} 之间")
+    if args.resync < 0:
+        parser.error("--resync 不能小于 0")
 
     try:
         base = normalize_base(args.server, args.port)
