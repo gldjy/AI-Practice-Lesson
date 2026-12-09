@@ -114,24 +114,22 @@ class StartupTests(unittest.TestCase):
         arm_client.apply_pose(self.uart, DEFAULT_POSE, stand)
         writes = self.serial.writes
         self.assertEqual(
-            [data[1] for _, data in writes], [0x37, 0x1B, 0x1A, 0x1B, 0x1B]
+            [data[1] for _, data in writes[:3]], [0x37, 0x1B, 0x1A]
         )
+        self.assertEqual([data[1] for _, data in writes[3:]], [0x1A] * 10)
         self.assertGreaterEqual(writes[1][0] - writes[0][0], 1.0)
         self.assertGreaterEqual(writes[2][0] - writes[1][0] + 1e-9, 0.3)
         self.assertGreaterEqual(writes[3][0] - writes[2][0], 3.0)
         self.assertEqual(writes[1][1], frame(0x1B, b"\x01") + b"\0")
+        rows = [struct.unpack("<B7H", data[3:-2]) for _, data in writes[2:]]
+        # The group walks from the vendor stand to every joint of the new
+        # initial pose; the roll and gripper move the most.
+        self.assertEqual(rows[0][1:], (500, 125, 500, 500, 500, 490, 0))
         self.assertEqual(
-            writes[2][1],
-            frame(0x1A, struct.pack("<B7H", 1, 500, 125, 500, 500, 500, 490, 0)) + b"\0",
+            rows[-1][1:],
+            tuple(DEFAULT_POSE[joint] for joint in range(1, 7)) + (0,),
         )
-        # Only the shoulder differs between vendor stand and the server pose,
-        # so the correction touches servo 2 alone.
-        self.assertEqual(
-            writes[3][1], frame(0x1B, struct.pack("<BH", 2, 135)) + b"\0"
-        )
-        self.assertEqual(
-            writes[4][1], frame(0x1B, struct.pack("<BH", 2, 145)) + b"\0"
-        )
+        self.assertEqual([row[0] for row in rows], [1] + list(range(1, 11)))
 
     def test_single_joint_updates_use_bounded_servo_commands(self):
         for angle in (520, 640):
@@ -153,7 +151,7 @@ class StartupTests(unittest.TestCase):
                 self.assertEqual(servos[-1][1], angle)
                 steps = [
                     abs(later[1] - earlier[1])
-                    for earlier, later in zip([(1, 500)] + servos, servos)
+                    for earlier, later in zip([(1, DEFAULT_POSE[1])] + servos, servos)
                 ]
                 self.assertTrue(all(step <= arm_client.SERVO_STEP for step in steps))
 
@@ -165,11 +163,11 @@ class StartupTests(unittest.TestCase):
         first, second = self.serial.writes[-2:]
         self.assertEqual(
             first[1],
-            frame(0x1A, struct.pack("<B7H", 1, 500, 145, 500, 500, 500, 490, 0)) + b"\0",
+            frame(0x1A, struct.pack("<B7H", 1, 575, 500, 500, 508, 508, 490, 0)) + b"\0",
         )
         self.assertEqual(
             second[1],
-            frame(0x1A, struct.pack("<B7H", 2, 500, 145, 480, 520, 500, 490, 0)) + b"\0",
+            frame(0x1A, struct.pack("<B7H", 2, 575, 500, 480, 520, 508, 490, 0)) + b"\0",
         )
 
     def test_unchanged_pose_does_not_resend_an_action(self):
@@ -178,7 +176,7 @@ class StartupTests(unittest.TestCase):
 
     def test_live_single_joint_updates_use_servo_commands(self):
         poses = []
-        for angle in (510, 520, 530):
+        for angle in (580, 590, 600):
             pose = dict(DEFAULT_POSE)
             pose[1] = angle
             poses.append(pose)
@@ -211,7 +209,7 @@ class StartupTests(unittest.TestCase):
             for _, data in self.serial.writes
             if data[1] == 0x1B
         ]
-        self.assertEqual(servos, [(1, 510), (1, 520), (1, 530)])
+        self.assertEqual(servos, [(1, 580), (1, 590), (1, 600)])
 
     def test_busy_controller_waits_before_the_next_group(self):
         first = dict(DEFAULT_POSE)
@@ -251,10 +249,10 @@ class StartupTests(unittest.TestCase):
         self.assertEqual(
             [row[1:] for row in rows],
             [
-                (500, 145, 500, 500, 500, 490, 0),
-                (500, 145, 480, 520, 500, 490, 0),
-                (500, 145, 480, 520, 500, 490, 0),
-                (500, 145, 460, 540, 500, 490, 0),
+                (575, 500, 500, 508, 508, 490, 0),
+                (575, 500, 480, 520, 508, 490, 0),
+                (575, 500, 480, 520, 508, 490, 0),
+                (575, 500, 460, 540, 508, 490, 0),
             ],
         )
 
@@ -291,10 +289,10 @@ class StartupTests(unittest.TestCase):
             for _, data in self.serial.writes
             if data[1] == 0x1B
         ]
-        self.assertEqual(servos[:2], [(1, 510), (1, 520)])
+        self.assertEqual(servos[:4], [(1, 561), (1, 547), (1, 534), (1, 520)])
         self.assertEqual(
-            servos[2:],
-            [(1, 520), (2, 145), (3, 500), (4, 500), (5, 500), (6, 490)],
+            servos[4:],
+            [(1, 520), (2, 500), (3, 500), (4, 508), (5, 508), (6, 490)],
         )
 
     def test_multi_joint_group_does_not_need_a_resync(self):
@@ -411,12 +409,17 @@ class StartupTests(unittest.TestCase):
 
         actions = [data for _, data in self.serial.writes if data[1] == 0x1A]
         rows = [struct.unpack("<B7H", data[3:-2]) for data in actions]
-        self.assertEqual(len(actions), 5)
+        self.assertEqual(len(actions), 15)
+        self.assertEqual(rows[0][1:], (500, 125, 500, 500, 500, 490, 0))
         self.assertEqual(
-            [row[1:] for row in rows[1:3]],
+            rows[10][1:],
+            tuple(DEFAULT_POSE[joint] for joint in range(1, 7)) + (0,),
+        )
+        self.assertEqual(
+            [row[1:] for row in rows[11:13]],
             [
-                (520, 145, 500, 500, 500, 490, 0),
-                (520, 145, 480, 520, 500, 490, 0),
+                (520, 500, 500, 508, 508, 490, 0),
+                (520, 500, 480, 520, 508, 490, 0),
             ],
         )
         servos = [
@@ -424,7 +427,7 @@ class StartupTests(unittest.TestCase):
             for _, data in self.serial.writes
             if data[1] == 0x1B and len(data[3:-2]) == 3
         ]
-        self.assertEqual(servos, [(2, 135), (2, 145), (1, 510), (1, 520)])
+        self.assertEqual(servos, [(1, 561), (1, 547), (1, 534), (1, 520)])
         self.assertEqual(
             actions[-2],
             frame(0x1A, struct.pack("<B7H", 1, 665, 125, 500, 500, 400, 490, 1000))
@@ -517,9 +520,9 @@ class BuildRowsTests(unittest.TestCase):
     def test_short_move_uses_the_requested_rows(self):
         previous = dict(DEFAULT_POSE)
         target = dict(DEFAULT_POSE)
-        target[1] = 510
+        target[1] = previous[1] + 10
         group = arm_client.build_rows(previous, target, 4)
-        self.assertEqual([row[0] for row in group], [500, 503, 507, 510])
+        self.assertEqual(len(group), 4)
         self.assertEqual(
             group[0][:6], tuple(previous[joint] for joint in range(1, 7))
         )

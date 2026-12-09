@@ -259,17 +259,22 @@
   }
 
   // Link lengths in mm, measured between rotation centers (see ArmParam.md).
+  // Scaled by 1.2% to match the measured 36.5 mm conveyor marker spacing.
   var LINK = {
-    baseToShoulder: 10,
-    upperArm: 110,
-    forearm: 88,
-    wristPitchToRoll: 65,
-    rollToGripper: 50,
-    finger: 58
+    baseToShoulder: 10.12,
+    upperArm: 111.32,
+    forearm: 89.06,
+    wristPitchToRoll: 65.78,
+    rollToGripper: 50.60,
+    finger: 58.70
   };
 
   // Visual mount height from the table to the shoulder axis.
   var BASE_HEIGHT = 26;
+
+  // The base plate is mounted with a 3 degree pitch relative to the table.
+  // Positive Z lowers the -X side, which is the conveyor side.
+  var BASE_PITCH = 3 * Math.PI / 180;
 
   // Collision planes. The arm must stay at least `clearance` mm on the side
   // each normal points to. `point` is any point on the plane. The same data
@@ -288,15 +293,15 @@
 
   // Keep in sync with arm_params.py.
   var JOINTS = [
-    { id: 1, name: "夹爪", min: 500, max: 665, initial: 500, hint: "增大夹紧，645 适合夹方块" },
-    { id: 2, name: "腕部旋转", min: 145, max: 500, initial: 145, hint: "增大逆时针，上限待测；大角度旋转注意摄像头线" },
+    { id: 1, name: "夹爪", min: 500, max: 665, initial: 575, hint: "增大夹紧，645 适合夹方块" },
+    { id: 2, name: "腕部旋转", min: 145, max: 500, initial: 500, hint: "增大逆时针，上限待测；大角度旋转注意摄像头线" },
     { id: 3, name: "腕部俯仰", min: 120, max: 500, initial: 500, hint: "减小内缩，120 垂直折下" },
-    { id: 4, name: "小臂", min: 500, max: 860, initial: 500, hint: "增大内收，860 垂直折下" },
-    { id: 5, name: "大臂", min: 150, max: 740, initial: 500, hint: "减小内收，500 与桌面垂直" },
+    { id: 4, name: "小臂", min: 500, max: 860, initial: 508, hint: "增大内收，508 与手臂平行，860 垂直折下" },
+    { id: 5, name: "大臂", min: 150, max: 740, initial: 508, hint: "减小内收，508 与底座面垂直" },
     { id: 6, name: "底座", min: 140, max: 860, initial: 490, hint: "增大逆时针，500 与传送带平行" }
   ];
 
-  var STAND_POSE = { 1: 500, 2: 145, 3: 500, 4: 500, 5: 500, 6: 490 };
+  var STAND_POSE = { 1: 575, 2: 500, 3: 500, 4: 508, 5: 508, 6: 490 };
   var BENT_POSE = { 1: 500, 2: 145, 3: 120, 4: 860, 5: 650, 6: 500 };
 
   // Degrees per protocol unit. 0~1000 maps to 0~240 degrees.
@@ -421,10 +426,16 @@
   basePlate.receiveShadow = true;
   scene.add(basePlate);
 
-  // Everything above the base plate turns with joint 6.
+  // The base plate is tilted by BASE_PITCH, and everything above it turns
+  // with joint 6.
+  var basePitch = new THREE.Group();
+  basePitch.name = "basePitch";
+  basePitch.rotation.z = BASE_PITCH;
+  scene.add(basePitch);
+
   var baseYaw = new THREE.Group();
   baseYaw.name = "baseYaw";
-  scene.add(baseYaw);
+  basePitch.add(baseYaw);
 
   var turret = new THREE.Mesh(new THREE.CylinderGeometry(26, 29, 12, 48), mat.base);
   turret.position.y = 12;
@@ -548,7 +559,10 @@
     }
   });
   ghost.visible = false;
-  scene.add(ghost);
+  var ghostPitch = new THREE.Group();
+  ghostPitch.rotation.z = BASE_PITCH;
+  ghostPitch.add(ghost);
+  scene.add(ghostPitch);
 
   var ghostParts = {
     shoulder: ghost.getObjectByName("shoulder"),
@@ -561,8 +575,8 @@
 
   function previewPose(pose) {
     ghost.rotation.y = (pose[6] - 500) * UNIT * D;
-    ghostParts.shoulder.rotation.z = (500 - pose[5]) * UNIT * D;
-    ghostParts.elbow.rotation.z = (pose[4] - 500) * UNIT * D;
+    ghostParts.shoulder.rotation.z = (508 - pose[5]) * UNIT * D;
+    ghostParts.elbow.rotation.z = (pose[4] - 508) * UNIT * D;
     ghostParts.wristPitch.rotation.z = (500 - pose[3]) * UNIT * D;
     ghostParts.wristRoll.rotation.y = (pose[2] - 500) * UNIT * D;
     var jaw = jawHalfAngle(pose[1]);
@@ -576,24 +590,29 @@
   }
 
   // Returns the world-space points the plane check samples: the joint
-  // centerline and three jaw points. Base yaw is applied here, so a plane at
-  // any orientation can be tested.
+  // centerline and three jaw points. Base yaw and pitch are applied here, so
+  // a plane at any orientation can be tested.
   function poseSamples(pose) {
-    var t5 = (500 - pose[5]) * UNIT * D;
-    var t4 = t5 + (pose[4] - 500) * UNIT * D;
+    var t5 = (508 - pose[5]) * UNIT * D;
+    var t4 = t5 + (pose[4] - 508) * UNIT * D;
     var t3 = t4 + (500 - pose[3]) * UNIT * D;
     var roll = (pose[2] - 500) * UNIT * D;
     var yaw = (pose[6] - 500) * UNIT * D;
     var cosYaw = Math.cos(yaw);
     var sinYaw = Math.sin(yaw);
+    var cosPitch = Math.cos(BASE_PITCH);
+    var sinPitch = Math.sin(BASE_PITCH);
     var points = [];
 
     function place(x, y, z) {
       var localX = LINK.baseToShoulder + x;
+      var yawX = localX * cosYaw + z * sinYaw;
+      var yawY = BASE_HEIGHT + y;
+      var yawZ = -localX * sinYaw + z * cosYaw;
       points.push(new THREE.Vector3(
-        localX * cosYaw + z * sinYaw,
-        BASE_HEIGHT + y,
-        -localX * sinYaw + z * cosYaw
+        yawX * cosPitch - yawY * sinPitch,
+        yawX * sinPitch + yawY * cosPitch,
+        yawZ
       ));
     }
 
@@ -660,8 +679,9 @@
     // Positive Y rotation is counterclockwise seen from above.
     baseYaw.rotation.y = (state[6] - 500) * UNIT * D;
     // Positive Z rotation tilts +Y toward -X, which is inward for this model.
-    shoulder.rotation.z = (500 - state[5]) * UNIT * D;
-    elbow.rotation.z = (state[4] - 500) * UNIT * D;
+    // Joints 4 and 5 use 508 as the straight reference.
+    shoulder.rotation.z = (508 - state[5]) * UNIT * D;
+    elbow.rotation.z = (state[4] - 508) * UNIT * D;
     wristPitch.rotation.z = (500 - state[3]) * UNIT * D;
     // Joint 2 increases counterclockwise per the test, but the viewing
     // direction was not recorded, so this sign is a model assumption.
@@ -696,9 +716,16 @@
   }
 
   function solveIK(target) {
+    // Undo the base pitch so the planar solve stays in the arm's own frame.
+    var cosPitch = Math.cos(BASE_PITCH);
+    var sinPitch = Math.sin(BASE_PITCH);
+    var ux = target.x * cosPitch + target.y * sinPitch;
+    var uy = -target.x * sinPitch + target.y * cosPitch;
+    var uz = target.z;
+
     // Turn the base toward the target, but do not flip to the opposite limit
     // when the target crosses behind the base.
-    var yawDeg = Math.atan2(-target.z, target.x) / D;
+    var yawDeg = Math.atan2(-uz, ux) / D;
     var yawMin = (JOINTS[5].min - 500) * UNIT;
     var yawMax = (JOINTS[5].max - 500) * UNIT;
     var joint6 = state[6];
@@ -713,8 +740,8 @@
     var forwardX = Math.cos(yaw);
     var forwardZ = -Math.sin(yaw);
 
-    var tx = target.x * forwardX + target.z * forwardZ - LINK.baseToShoulder;
-    var ty = target.y - BASE_HEIGHT;
+    var tx = ux * forwardX + uz * forwardZ - LINK.baseToShoulder;
+    var ty = uy - BASE_HEIGHT;
     ty = Math.max(ty, 10 - BASE_HEIGHT);
 
     var radius = Math.sqrt(tx * tx + ty * ty);
@@ -724,8 +751,8 @@
       radius = MAX_REACH;
     }
 
-    var phi5 = (90 + (500 - state[5]) * UNIT) * D;
-    var bend4 = (state[4] - 500) * UNIT * D;
+    var phi5 = (90 + (508 - state[5]) * UNIT) * D;
+    var bend4 = (state[4] - 508) * UNIT * D;
     var bend3 = (500 - state[3]) * UNIT * D;
     if (bend4 < 0.02 && radius < MAX_REACH - 1) {
       // Break the straight-arm singularity; a pure radial error has no
@@ -733,9 +760,9 @@
       bend4 = 0.02;
     }
 
-    var phi5Min = (90 + (500 - JOINTS[4].max) * UNIT) * D;
-    var phi5Max = (90 + (500 - JOINTS[4].min) * UNIT) * D;
-    var bend4Max = (JOINTS[3].max - 500) * UNIT * D;
+    var phi5Min = (90 + (508 - JOINTS[4].max) * UNIT) * D;
+    var phi5Max = (90 + (508 - JOINTS[4].min) * UNIT) * D;
+    var bend4Max = (JOINTS[3].max - 508) * UNIT * D;
     var bend3Max = (500 - JOINTS[2].min) * UNIT * D;
     var damping2 = 100;
 
@@ -789,10 +816,10 @@
         500 - (bend3 / D) / UNIT, JOINTS[2].min, JOINTS[2].max
       )),
       4: Math.round(clampValue(
-        500 + (bend4 / D) / UNIT, JOINTS[3].min, JOINTS[3].max
+        508 + (bend4 / D) / UNIT, JOINTS[3].min, JOINTS[3].max
       )),
       5: Math.round(clampValue(
-        500 - (phi5 / D - 90) / UNIT, JOINTS[4].min, JOINTS[4].max
+        508 - (phi5 / D - 90) / UNIT, JOINTS[4].min, JOINTS[4].max
       )),
       6: joint6
     };
