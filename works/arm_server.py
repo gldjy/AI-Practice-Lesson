@@ -24,6 +24,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 from arm_params import DEFAULT_POSE, format_pose, normalize_pose
+from task_pick import TaskState
 
 WORKS_DIR = Path(__file__).resolve().parent
 API_PATH = "/api/pose"
@@ -31,6 +32,7 @@ PRESETS_PATH = "/api/presets"
 TRANS_PATH = "/api/trans"
 DETECTION_FRAME_PATH = "/api/detection/frame"
 DETECTION_STREAM_PATH = "/api/detection/stream"
+TASK_PATH = "/api/task"
 PRESET_FILE = Path(
     os.environ.get("ARM_PRESETS_PATH") or (WORKS_DIR / ".data" / "presets.json")
 )
@@ -345,6 +347,7 @@ class DetectionFrameState:
 STATE = PoseState(DEFAULT_POSE)
 TRANS_STATE = TransState()
 DETECTION_FRAMES = DetectionFrameState()
+TASK_STATE = TaskState()
 
 
 class Handler(SimpleHTTPRequestHandler):
@@ -370,6 +373,9 @@ class Handler(SimpleHTTPRequestHandler):
             return
         if path == DETECTION_STREAM_PATH:
             self.stream_detection()
+            return
+        if path == TASK_PATH:
+            self.send_json({**TASK_STATE.payload(), **TASK_STATE.detection_snapshot()})
             return
         if path == PRESETS_PATH:
             self.send_json(get_presets().payload())
@@ -401,7 +407,39 @@ class Handler(SimpleHTTPRequestHandler):
                 self.send_json({"error": "请求内容不是 JPEG 图像"}, 400)
                 return
             DETECTION_FRAMES.publish(frame)
+            try:
+                detections = json.loads(self.headers.get("X-Detections", "[]"))
+                if isinstance(detections, list):
+                    TASK_STATE.publish_detections(detections)
+            except ValueError:
+                pass
             self.send_json({"ok": True})
+            return
+        if path == TASK_PATH:
+            try:
+                payload = self.read_json(limit=1024)
+                if "state" in payload:
+                    state = payload["state"]
+                    message = payload.get("message", "")
+                    if state not in ("idle", "running", "stopping", "complete", "error"):
+                        raise ValueError("无效的任务状态")
+                    self.send_json(TASK_STATE.set_status(state, str(message)))
+                    return
+                if payload.get("ack"):
+                    with TASK_STATE.lock:
+                        TASK_STATE.request = "idle"
+                        status = dict(TASK_STATE.status)
+                    self.send_json(status)
+                    return
+                task = payload.get("task")
+                command = payload.get("command")
+                if task != "pick" or command not in ("start", "stop"):
+                    raise ValueError("无效的分拣任务命令")
+            except (AttributeError, ValueError, PresetError) as exc:
+                self.send_json({"error": str(exc)}, 400)
+                return
+            TRANS_STATE.stop()
+            self.send_json(TASK_STATE.remote_command(command))
             return
         if path == PRESETS_PATH:
             self.create_preset()

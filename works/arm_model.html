@@ -105,6 +105,13 @@
   }
   .trans-control .ctrl { grid-template-columns: 72px 52px 1fr; }
   .trans-control .actions { display: flex; gap: 8px; }
+  .task-control {
+    margin-top: 14px;
+    padding-top: 12px;
+    border-top: 1px solid var(--line);
+  }
+  .task-control .actions { display: flex; gap: 8px; margin-top: 8px; }
+  .task-status { margin: 7px 0 0; color: var(--muted); font-size: 11px; }
   .camera-preview {
     width: 100%;
     margin: 10px 0 2px;
@@ -250,6 +257,14 @@
       <input id="transSpeed" type="range" min="-0.1" max="0.1" step="0.005" value="0">
     </div>
     <div class="actions"><button id="transStop" type="button">停止传送带</button></div>
+  </div>
+  <div class="task-control">
+    <div class="presets-head"><span>分拣任务</span><span id="taskBadge" class="preset-tag">空闲</span></div>
+    <div class="actions">
+      <button id="taskStart" type="button">启动任务</button>
+      <button id="taskStop" type="button">停止任务</button>
+    </div>
+    <p class="task-status" id="taskMessage">任务未启动</p>
   </div>
   <div class="presets">
     <div class="presets-head">
@@ -1000,6 +1015,66 @@
   }).catch(function () {
     transState.textContent = "连接断开";
   });
+
+  var TASK_URL = "./api/task";
+  var taskPollTimer = null;
+  var taskRequestBusy = false;
+  var taskButtons = [document.getElementById("taskStart"), document.getElementById("taskStop")];
+  function sendTaskCommand(command) {
+    taskButtons.forEach(function (button) { button.disabled = true; });
+    fetch(TASK_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ task: "pick", command: command })
+    }).then(function (response) {
+      if (!response.ok) throw new Error("HTTP " + response.status);
+      return response.json();
+    }).then(updateTaskStatus).catch(function (error) {
+      document.getElementById("taskMessage").textContent = "任务请求失败: " + error.message;
+    }).finally(function () {
+      taskButtons.forEach(function (button) { button.disabled = false; });
+    });
+  }
+  function updateTaskStatus(data) {
+    var labels = {
+      idle: "空闲", starting: "启动中", running: "运行中",
+      stopping: "停止中", complete: "完成", error: "错误"
+    };
+    document.getElementById("taskBadge").textContent = labels[data.state] || data.state;
+    document.getElementById("taskMessage").textContent = data.message || "";
+    document.getElementById("taskStart").disabled = ["starting", "running", "stopping"].indexOf(data.state) >= 0;
+    document.getElementById("taskStop").disabled = ["idle", "complete", "error"].indexOf(data.state) >= 0;
+    var taskActive = ["starting", "running", "stopping"].indexOf(data.state) >= 0;
+    transInput.disabled = taskActive;
+    document.getElementById("transStop").disabled = taskActive;
+    JOINTS.forEach(function (joint) {
+      rangeInputs[joint.id].disabled = taskActive;
+    });
+    document.getElementById("presetAdd").disabled = taskActive;
+    presetListEl.querySelectorAll("button").forEach(function (button) {
+      button.disabled = taskActive || button.dataset.act !== "copy";
+    });
+  }
+  document.getElementById("taskStart").addEventListener("click", function () {
+    sendTaskCommand("start");
+  });
+  document.getElementById("taskStop").addEventListener("click", function () {
+    sendTaskCommand("stop");
+  });
+  function pollTask() {
+    if (taskRequestBusy) return;
+    taskRequestBusy = true;
+    fetch(TASK_URL, { cache: "no-store" }).then(function (response) {
+      if (!response.ok) throw new Error("HTTP " + response.status);
+      return response.json();
+    }).then(updateTaskStatus).catch(function () {
+      document.getElementById("taskBadge").textContent = "离线";
+    }).finally(function () {
+      taskRequestBusy = false;
+      taskPollTimer = window.setTimeout(pollTask, 500);
+    });
+  }
+  pollTask();
 
   var limitTimer = null;
 

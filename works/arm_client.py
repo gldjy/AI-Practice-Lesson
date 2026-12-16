@@ -65,7 +65,45 @@ def fetch_trans_speed(base, timeout=FETCH_TIMEOUT):
     return speed, seq
 
 
-def detection_loop(args, base, stopped):
+def fetch_task(base, timeout=FETCH_TIMEOUT):
+    with urlopen(base + "/api/task", timeout=timeout) as response:
+        return json.load(response)
+
+
+def send_task_status(base, state, message):
+    request = Request(
+        base + "/api/task",
+        data=json.dumps({"state": state, "message": message}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urlopen(request, timeout=2.0) as response:
+        return json.load(response)
+
+
+def acknowledge_task(base):
+    request = Request(
+        base + "/api/task",
+        data=b'{"ack":true}',
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urlopen(request, timeout=2.0):
+        pass
+
+
+def publish_pose(base, pose):
+    request = Request(
+        base + "/api/pose",
+        data=json.dumps({"pose": pose}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urlopen(request, timeout=2.0):
+        pass
+
+
+    def detection_loop(args, base, stopped):
     """Runs the shared preview detector and publishes annotated JPEG frames."""
     import cv2
 
@@ -110,7 +148,21 @@ def detection_loop(args, base, stopped):
             request = Request(
                 base + "/api/detection/frame",
                 data=jpeg.tobytes(),
-                headers={"Content-Type": "image/jpeg"},
+                headers={
+                    "Content-Type": "image/jpeg",
+                    "X-Detections": json.dumps([
+                        {
+                            "label": item["label"],
+                            "score": item["score"],
+                            "box": item["box"],
+                            "center": [
+                                (item["box"][0] + item["box"][2]) / (2 * frame.shape[1]),
+                                (item["box"][1] + item["box"][3]) / (2 * frame.shape[0]),
+                            ],
+                        }
+                        for item in detections
+                    ]),
+                },
                 method="POST",
             )
             try:
@@ -367,9 +419,56 @@ def run_arm(args, base, target_pose):
         trans_speed = 0.0
         trans_seq = None
         trans_lost = False
+        task_runner = None
+        task_command = None
 
         while True:
             check_uart(uart)
+            try:
+                task_data = fetch_task(base)
+                command = task_data.get("command")
+                if command in ("start", "stop") and command != task_command:
+                    acknowledge_task(base)
+                    task_command = command
+                    if command == "start" and task_runner is None:
+                        if detection_thread is None:
+                            send_task_status(base, "error", "启动分拣任务需要 --model-dir 检测模型")
+                            task_command = None
+                        else:
+                            from task_pick import RemoteTaskState, TaskRunner
+
+                            task_runner = TaskRunner(
+                                uart,
+                                RemoteTaskState(base),
+                                lambda pose: publish_pose(base, pose),
+                                lambda: fetch_task(base),
+                                initial_pose=last,
+                            )
+                            task_runner.start()
+                    elif command == "stop" and task_runner is not None:
+                        task_runner.stop()
+                if task_runner is not None:
+                    task_runner.tick()
+                    if task_runner.phase == "idle":
+                        if task_runner.pose is not None:
+                            last = dict(task_runner.pose)
+                        task_runner = None
+                        task_command = None
+            except Exception as exc:
+                print(f"[Warning] 分拣任务控制异常: {exc}", flush=True)
+                if task_runner is not None:
+                    try:
+                        uart.setTransSpeed(0.0)
+                        send_task_status(base, "error", str(exc))
+                    except Exception:
+                        pass
+                    task_runner = None
+                    task_command = None
+
+            if task_runner is not None:
+                time.sleep(BUSY_DELAY)
+                continue
+
             try:
                 desired_speed, current_trans_seq = fetch_trans_speed(base)
                 if trans_lost:
