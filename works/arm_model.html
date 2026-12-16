@@ -105,6 +105,15 @@
   }
   .trans-control .ctrl { grid-template-columns: 72px 52px 1fr; }
   .trans-control .actions { display: flex; gap: 8px; }
+  .camera-preview {
+    width: 100%;
+    margin: 10px 0 2px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: #05080c;
+    aspect-ratio: 4 / 3;
+    object-fit: contain;
+  }
   .presets {
     margin-top: 16px;
     padding-top: 12px;
@@ -231,6 +240,7 @@
     <span id="syncState" class="sync">本地模式</span>
   </div>
   <p class="sub">尺寸单位 mm · 角度 0~1000 对应 0~240°</p>
+  <img class="camera-preview" src="./api/detection/stream" alt="摄像头目标检测预览，等待客户端画面">
   <div id="controls"></div>
   <div class="trans-control">
     <div class="presets-head"><span>传送带速度</span><span id="transState">0.000 m/s</span></div>

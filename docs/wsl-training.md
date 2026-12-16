@@ -178,6 +178,21 @@ $VENV/bin/python tools/preview_detection.py --model-dir <save_dir>/inference \
 
 主要参数包括 `--device CPU|GPU`、`--threads`、`--threshold`、`--max-frames`、`--no-show` 与 `--save`。`--threshold` 默认取 `infer_cfg.yml` 中的 `draw_threshold`。运行时按 `q` 或 `Esc` 退出。无可用 X11 或 Wayland 时 `cv2.imshow` 会报错，此时使用 `--no-show --save` 输出文件。
 
+### 6.3 在机械臂网页中预览检测
+
+`arm_client.py` 可复用同一套检测实现，把摄像头画面和标注上传到 `arm_server.py`，网页通过 MJPEG 显示。客户端需安装 `deploy` 依赖组，并可访问摄像头和导出模型目录。服务器只缓存最新 JPEG，不写入磁盘。
+
+```bash
+# 操作端
+python works/arm_server.py --host 0.0.0.0
+
+# AIBOX 端，模型目录应指向包含 model.pdmodel 的导出目录
+python works/arm_client.py --server <server-ip> --serial /dev/ttyUSB0 \\
+  --model-dir <model-dir> --camera /dev/deepCamera
+```
+
+省略 `--model-dir` 时不启动目标检测和摄像头采集，机械臂与传送带功能照常运行。可用 `--device GPU` 选择 GPU 推理，`--threads` 设置 CPU 线程数，`--threshold` 覆盖模型默认置信度阈值。
+
 接入其他模型或应用时需注意以下三点：
 
 1. 训练使用 RGB，OpenCV 读取的是 BGR，必须转换；否则红蓝通道颠倒，且 mAP 无法暴露该问题。

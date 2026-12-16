@@ -5,17 +5,23 @@ Mirrors the pose published by arm_server.py to the physical arm.
 Run on the kit:
     python arm_client.py --server 127.0.0.1 --port 8000 --serial /dev/ttyUSB0
 
+Enable camera detection preview:
+    python arm_client.py --server 192.168.1.10 --serial /dev/ttyUSB0 \\
+        --model-dir /opt/models/fivecubes/inference/model --camera /dev/deepCamera
+
 Test the network side without hardware:
     python arm_client.py --server 127.0.0.1 --dry-run
 """
 
 import argparse
+import importlib.util
 import json
 import math
+from pathlib import Path
 import threading
 import time
 from urllib.parse import urlparse
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 from arm_params import VENDOR_STAND, format_pose, normalize_pose
 
@@ -57,6 +63,76 @@ def fetch_trans_speed(base, timeout=FETCH_TIMEOUT):
     if not math.isfinite(speed) or not -0.1 <= speed <= 0.1:
         raise ValueError(f"服务器传送带速度超出范围: {speed}")
     return speed, seq
+
+
+def detection_loop(args, base, stopped):
+    """Runs the shared preview detector and publishes annotated JPEG frames."""
+    import cv2
+
+    preview_path = Path(__file__).resolve().parents[1] / "tools" / "preview_detection.py"
+    spec = importlib.util.spec_from_file_location("preview_detection", preview_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"无法加载检测模块: {preview_path}")
+    preview = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(preview)
+
+    model_dir = preview.resolve_model_dir(args.model_dir)
+    infer_cfg = preview.load_infer_config(model_dir)
+    threshold = (
+        args.threshold
+        if args.threshold is not None
+        else float(infer_cfg.get("draw_threshold", 0.5))
+    )
+    predictor = preview.create_predictor(model_dir, args.device, args.threads)
+    capture = preview.open_source(args.camera)
+    if capture is None:
+        raise ValueError("检测预览需要摄像头或视频流，不能使用单张图片")
+    capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    print(f"[Info] 检测预览已启动: {args.camera}, model={model_dir}", flush=True)
+    frame_times = []
+    try:
+        while not stopped.is_set():
+            ok, frame = capture.read()
+            if not ok:
+                if stopped.wait(0.05):
+                    break
+                continue
+            started = time.perf_counter()
+            detections = preview.detect(predictor, frame, infer_cfg, threshold)
+            frame_times = (frame_times + [time.perf_counter() - started])[-30:]
+            fps = 1.0 / preview.mean(frame_times) if frame_times else 0.0
+            annotated = preview.draw(frame, detections, fps)
+            encoded, jpeg = cv2.imencode(
+                ".jpg", annotated, [cv2.IMWRITE_JPEG_QUALITY, args.preview_quality]
+            )
+            if not encoded:
+                continue
+            request = Request(
+                base + "/api/detection/frame",
+                data=jpeg.tobytes(),
+                headers={"Content-Type": "image/jpeg"},
+                method="POST",
+            )
+            try:
+                with urlopen(request, timeout=2.0) as response:
+                    if response.status != 200:
+                        raise RuntimeError(f"HTTP {response.status}")
+            except Exception as exc:
+                if not stopped.is_set():
+                    print(f"[Warning] 上传检测预览失败: {exc}", flush=True)
+                    stopped.wait(1.0)
+    finally:
+        capture.release()
+        print("[Info] 检测预览已停止", flush=True)
+
+
+def run_detection(args, base, stopped):
+    try:
+        detection_loop(args, base, stopped)
+    except SystemExit as exc:
+        print(f"[Error] 检测预览退出: {exc}", flush=True)
+    except Exception as exc:
+        print(f"[Error] 检测预览退出: {exc}", flush=True)
 
 
 def wait_for_pose(base):
@@ -261,9 +337,19 @@ def run_arm(args, base, target_pose):
 
     stopped = threading.Event()
     heart_thread = threading.Thread(target=heartbeat, args=(uart, stopped), daemon=True)
+    detection_stopped = threading.Event()
+    detection_thread = None
+    if args.model_dir:
+        detection_thread = threading.Thread(
+            target=run_detection,
+            args=(args, base, detection_stopped),
+            daemon=True,
+        )
     reset_on_exit = False
     try:
         heart_thread.start()
+        if detection_thread is not None:
+            detection_thread.start()
         uart.setTransSpeed(0.0)
         stand_pose = initialize_arm(uart)
 
@@ -355,9 +441,12 @@ def run_arm(args, base, target_pose):
             print(f"[Warning] 关闭串口时出错: {exc}")
         finally:
             stopped.set()
+            detection_stopped.set()
             uart.close()
             if heart_thread.ident is not None:
                 heart_thread.join(timeout=1.5)
+            if detection_thread is not None and detection_thread.ident is not None:
+                detection_thread.join(timeout=3.0)
 
 
 def main():
@@ -375,6 +464,12 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="不打开串口，只打印姿态")
     parser.add_argument("--yes", action="store_true", help="跳过启动确认")
     parser.add_argument("--trace-serial", action="store_true", help="打印实际发送的串口帧")
+    parser.add_argument("--model-dir", help="PaddleDetection 导出模型目录，启用摄像头检测预览")
+    parser.add_argument("--camera", default="/dev/deepCamera", help="摄像头设备或视频流地址")
+    parser.add_argument("--device", default="CPU", choices=["CPU", "GPU"], help="检测设备")
+    parser.add_argument("--threads", type=int, default=4, help="CPU 推理线程数")
+    parser.add_argument("--threshold", type=float, default=None, help="检测置信度阈值")
+    parser.add_argument("--preview-quality", type=int, default=80, help="预览 JPEG 质量 1~100")
     parser.add_argument("--force-start", action="store_true", help="允许从远离安全 stand 的姿态启动（危险）")
     args = parser.parse_args()
 
@@ -382,6 +477,12 @@ def main():
         parser.error("--rate 必须大于 0")
     if args.resync < 0:
         parser.error("--resync 不能小于 0")
+    if args.threads < 1:
+        parser.error("--threads 必须大于 0")
+    if args.threshold is not None and not 0 <= args.threshold <= 1:
+        parser.error("--threshold 必须在 0~1 之间")
+    if not 1 <= args.preview_quality <= 100:
+        parser.error("--preview-quality 必须在 1~100 之间")
 
     try:
         base = normalize_base(args.server, args.port)

@@ -29,6 +29,8 @@ WORKS_DIR = Path(__file__).resolve().parent
 API_PATH = "/api/pose"
 PRESETS_PATH = "/api/presets"
 TRANS_PATH = "/api/trans"
+DETECTION_FRAME_PATH = "/api/detection/frame"
+DETECTION_STREAM_PATH = "/api/detection/stream"
 PRESET_FILE = Path(
     os.environ.get("ARM_PRESETS_PATH") or (WORKS_DIR / ".data" / "presets.json")
 )
@@ -317,8 +319,32 @@ class TransState:
         return self.update(0.0)
 
 
+class DetectionFrameState:
+    """Keeps only the newest annotated camera frame in memory."""
+
+    def __init__(self):
+        self.frame = None
+        self.seq = 0
+        self.condition = threading.Condition()
+
+    def publish(self, frame):
+        with self.condition:
+            self.frame = frame
+            self.seq += 1
+            self.condition.notify_all()
+
+    def wait_next(self, seq, timeout=1.0):
+        with self.condition:
+            if self.seq <= seq:
+                self.condition.wait(timeout)
+            if self.seq <= seq:
+                return None, seq
+            return self.frame, self.seq
+
+
 STATE = PoseState(DEFAULT_POSE)
 TRANS_STATE = TransState()
+DETECTION_FRAMES = DetectionFrameState()
 
 
 class Handler(SimpleHTTPRequestHandler):
@@ -342,6 +368,9 @@ class Handler(SimpleHTTPRequestHandler):
         if path == TRANS_PATH:
             self.send_json(TRANS_STATE.snapshot())
             return
+        if path == DETECTION_STREAM_PATH:
+            self.stream_detection()
+            return
         if path == PRESETS_PATH:
             self.send_json(get_presets().payload())
             return
@@ -359,6 +388,21 @@ class Handler(SimpleHTTPRequestHandler):
 
     def do_POST(self):
         path = normalized_path(self.path)
+        if path == DETECTION_FRAME_PATH:
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                length = 0
+            if length <= 0 or length > 8 * 1024 * 1024:
+                self.send_json({"error": "图像数据为空或超过 8 MiB"}, 400)
+                return
+            frame = self.rfile.read(length)
+            if not frame.startswith(b"\xff\xd8") or not frame.endswith(b"\xff\xd9"):
+                self.send_json({"error": "请求内容不是 JPEG 图像"}, 400)
+                return
+            DETECTION_FRAMES.publish(frame)
+            self.send_json({"ok": True})
+            return
         if path == PRESETS_PATH:
             self.create_preset()
             return
@@ -473,6 +517,29 @@ class Handler(SimpleHTTPRequestHandler):
         try:
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def stream_detection(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+        self.send_header("Pragma", "no-cache")
+        self.end_headers()
+        seq = 0
+        try:
+            while True:
+                frame, seq = DETECTION_FRAMES.wait_next(seq)
+                if frame is None:
+                    continue
+                self.wfile.write(
+                    b"--frame\r\n"
+                    b"Content-Type: image/jpeg\r\n"
+                    + f"Content-Length: {len(frame)}\r\n\r\n".encode("ascii")
+                    + frame
+                    + b"\r\n"
+                )
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
             pass
 
 
