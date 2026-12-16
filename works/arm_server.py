@@ -11,6 +11,7 @@ The page is available at http://127.0.0.1:8000/arm_model.html.
 
 import argparse
 import json
+import math
 import os
 import posixpath
 import socket
@@ -27,6 +28,7 @@ from arm_params import DEFAULT_POSE, format_pose, normalize_pose
 WORKS_DIR = Path(__file__).resolve().parent
 API_PATH = "/api/pose"
 PRESETS_PATH = "/api/presets"
+TRANS_PATH = "/api/trans"
 PRESET_FILE = Path(
     os.environ.get("ARM_PRESETS_PATH") or (WORKS_DIR / ".data" / "presets.json")
 )
@@ -293,7 +295,30 @@ class PoseState:
         return {"pose": pose, "seq": seq, "updated": updated}
 
 
+class TransState:
+    """Keeps the non-persistent conveyor target speed."""
+
+    def __init__(self):
+        self.speed = 0.0
+        self.seq = 0
+        self.lock = threading.Lock()
+
+    def snapshot(self):
+        with self.lock:
+            return {"speed": self.speed, "seq": self.seq}
+
+    def update(self, speed):
+        with self.lock:
+            self.speed = speed
+            self.seq += 1
+            return {"speed": self.speed, "seq": self.seq}
+
+    def stop(self):
+        return self.update(0.0)
+
+
 STATE = PoseState(DEFAULT_POSE)
+TRANS_STATE = TransState()
 
 
 class Handler(SimpleHTTPRequestHandler):
@@ -314,6 +339,9 @@ class Handler(SimpleHTTPRequestHandler):
         if path == API_PATH:
             self.send_json(STATE.payload())
             return
+        if path == TRANS_PATH:
+            self.send_json(TRANS_STATE.snapshot())
+            return
         if path == PRESETS_PATH:
             self.send_json(get_presets().payload())
             return
@@ -333,6 +361,17 @@ class Handler(SimpleHTTPRequestHandler):
         path = normalized_path(self.path)
         if path == PRESETS_PATH:
             self.create_preset()
+            return
+        if path == TRANS_PATH:
+            try:
+                payload = self.read_json(limit=1024)
+                speed = float(payload["speed"])
+                if not math.isfinite(speed) or not -0.1 <= speed <= 0.1:
+                    raise ValueError("传送带速度范围为 -0.1~0.1 m/s")
+            except (KeyError, TypeError, ValueError, PresetError) as exc:
+                self.send_json({"error": str(exc) or "无效的速度"}, 400)
+                return
+            self.send_json(TRANS_STATE.update(speed))
             return
         if path != API_PATH:
             self.send_error(404)
@@ -458,6 +497,8 @@ def main():
     parser.add_argument("--no-browser", action="store_true", help="不自动打开浏览器")
     args = parser.parse_args()
 
+    TRANS_STATE.stop()
+
     if not (WORKS_DIR / "arm_model.html").exists():
         print("[Error] 找不到 arm_model.html")
         return 1
@@ -490,6 +531,7 @@ def main():
     except KeyboardInterrupt:
         print("\n[Info] 服务已停止")
     finally:
+        TRANS_STATE.stop()
         server.server_close()
     return 0
 

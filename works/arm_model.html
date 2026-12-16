@@ -98,6 +98,13 @@
     accent-color: var(--accent);
     cursor: pointer;
   }
+  .trans-control {
+    margin-top: 14px;
+    padding-top: 12px;
+    border-top: 1px solid var(--line);
+  }
+  .trans-control .ctrl { grid-template-columns: 72px 52px 1fr; }
+  .trans-control .actions { display: flex; gap: 8px; }
   .presets {
     margin-top: 16px;
     padding-top: 12px;
@@ -225,6 +232,15 @@
   </div>
   <p class="sub">尺寸单位 mm · 角度 0~1000 对应 0~240°</p>
   <div id="controls"></div>
+  <div class="trans-control">
+    <div class="presets-head"><span>传送带速度</span><span id="transState">0.000 m/s</span></div>
+    <div class="ctrl">
+      <span class="name">反向 ← 正向</span>
+      <span class="val" id="transValue">0.000</span>
+      <input id="transSpeed" type="range" min="-0.1" max="0.1" step="0.005" value="0">
+    </div>
+    <div class="actions"><button id="transStop" type="button">停止传送带</button></div>
+  </div>
   <div class="presets">
     <div class="presets-head">
       <span>动作组</span>
@@ -918,6 +934,7 @@
   }
 
   var API_URL = "./api/pose";
+  var TRANS_URL = "./api/trans";
   var POLL_INTERVAL = 250;
   var syncEnabled = true;
   var syncTimer = null;
@@ -929,6 +946,50 @@
   var lastSeq = null;
   var lastUpdated = null;
   var localLockUntil = 0;
+
+  var transInput = document.getElementById("transSpeed");
+  var transValue = document.getElementById("transValue");
+  var transState = document.getElementById("transState");
+  var transTimer = null;
+
+  function sendTransSpeed(speed) {
+    fetch(TRANS_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ speed: speed })
+    }).then(function (response) {
+      if (!response.ok) throw new Error("HTTP " + response.status);
+      return response.json();
+    }).then(function (data) {
+      transState.textContent = Number(data.speed).toFixed(3) + " m/s";
+    }).catch(function () {
+      transState.textContent = "连接断开";
+    });
+  }
+
+  transInput.addEventListener("input", function () {
+    var speed = Number(transInput.value);
+    transValue.textContent = speed.toFixed(3);
+    if (transTimer) window.clearTimeout(transTimer);
+    transTimer = window.setTimeout(function () { sendTransSpeed(speed); }, 80);
+  });
+  document.getElementById("transStop").addEventListener("click", function () {
+    transInput.value = "0";
+    transValue.textContent = "0.000";
+    if (transTimer) window.clearTimeout(transTimer);
+    sendTransSpeed(0);
+  });
+  fetch(TRANS_URL, { cache: "no-store" }).then(function (response) {
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    return response.json();
+  }).then(function (data) {
+    var speed = Number(data.speed) || 0;
+    transInput.value = speed;
+    transValue.textContent = speed.toFixed(3);
+    transState.textContent = speed.toFixed(3) + " m/s";
+  }).catch(function () {
+    transState.textContent = "连接断开";
+  });
 
   var limitTimer = null;
 

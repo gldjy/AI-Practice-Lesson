@@ -11,6 +11,7 @@ Test the network side without hardware:
 
 import argparse
 import json
+import math
 import threading
 import time
 from urllib.parse import urlparse
@@ -43,6 +44,19 @@ def fetch_pose(base, timeout=FETCH_TIMEOUT):
         payload = json.load(response)
     raw = payload.get("pose") if isinstance(payload, dict) and "pose" in payload else payload
     return normalize_pose(raw)
+
+
+def fetch_trans_speed(base, timeout=FETCH_TIMEOUT):
+    """Reads the current non-persistent conveyor speed command."""
+    with urlopen(base + "/api/trans", timeout=timeout) as response:
+        if response.status != 200:
+            raise RuntimeError(f"HTTP {response.status}")
+        payload = json.load(response)
+    speed = float(payload["speed"])
+    seq = int(payload["seq"])
+    if not math.isfinite(speed) or not -0.1 <= speed <= 0.1:
+        raise ValueError(f"服务器传送带速度超出范围: {speed}")
+    return speed, seq
 
 
 def wait_for_pose(base):
@@ -250,6 +264,7 @@ def run_arm(args, base, target_pose):
     reset_on_exit = False
     try:
         heart_thread.start()
+        uart.setTransSpeed(0.0)
         stand_pose = initialize_arm(uart)
 
         print(f"[Info] 调整到 server 姿态: {format_pose(target_pose)}", flush=True)
@@ -261,9 +276,31 @@ def run_arm(args, base, target_pose):
         last_change = time.monotonic()
         pending_resync = False
         print(f"[Info] 等待网页姿态更新: {base}/api/pose", flush=True)
+        print(f"[Info] 等待网页传送带指令: {base}/api/trans", flush=True)
+        uart.setTransSpeed(0.0)
+        trans_speed = 0.0
+        trans_seq = None
+        trans_lost = False
 
         while True:
             check_uart(uart)
+            try:
+                desired_speed, current_trans_seq = fetch_trans_speed(base)
+                if trans_lost:
+                    print("[Info] 传送带控制服务器已恢复")
+                    trans_lost = False
+                if current_trans_seq != trans_seq or desired_speed != trans_speed:
+                    uart.setTransSpeed(desired_speed)
+                    trans_speed = desired_speed
+                    trans_seq = current_trans_seq
+                    print(f"[Trans] {trans_speed:.3f} m/s", flush=True)
+            except Exception as exc:
+                if not trans_lost:
+                    print(f"[Warning] 传送带控制服务器不可用，传送带已停止: {exc}")
+                    trans_lost = True
+                if trans_speed != 0.0:
+                    uart.setTransSpeed(0.0)
+                    trans_speed = 0.0
             if uart.getArmActionsBusy():
                 # Wait for the running group; the server keeps the newest
                 # pose, so polling again now would only waste requests.
@@ -312,6 +349,8 @@ def run_arm(args, base, target_pose):
                 uart.stop(0, 0)
             else:
                 print("[Info] 初始化中断或通信异常，关闭串口。")
+                if uart.running and uart.io_error is None:
+                    uart.setTransSpeed(0.0)
         except Exception as exc:
             print(f"[Warning] 关闭串口时出错: {exc}")
         finally:
