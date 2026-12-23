@@ -9,17 +9,25 @@ from urllib.request import Request, urlopen
 
 OPEN = 550
 CLOSED = 647
-BELT_SPEED = 0.016
+BELT_SPEED = 0.018
 BELT_X = (0.37, 0.61)
 BELT_Y = (0.30, 0.80)
 BELT_2_Y = 0.30
 BELT_3_Y = 0.55
 BELT_4_Y = 0.80
-TARGET_TOLERANCE_Y = 0.025
+TARGET_TOLERANCE_Y = 0.012
+COARSE_ZONE_Y = 0.08
+PULSE_MIN = 0.06
+PULSE_MAX = 0.30
+PULSE_SETTLE = 0.50
+PULSE_GAIN = 0.50
+NOMINAL_RATE_Y = 0.12
+RATE_MIN = 0.03
+RATE_MAX = 0.25
 DETECTION_MAX_AGE = 1.5
 VOICE_WINDOW = 1.8
 VOICE_TIMEOUT = 25.0
-STEP_DELAY = 1.0
+STEP_DELAY = 0.5
 
 COLOR_LABELS = {
     "黄色": "cube_yellow",
@@ -181,6 +189,13 @@ class TaskRunner:
         self.detection_seq = 0
         self.detection_seen = 0.0
         self.target_color = None
+        self.align_mode = "decide"
+        self.align_deadline = 0.0
+        self.align_wait_seq = 0
+        self.align_gain = NOMINAL_RATE_Y
+        self.align_pulse_duration = 0.0
+        self.align_pulse_direction = 0
+        self.align_pulse_start_y = 0.0
 
     def _set_speed(self, speed):
         if speed != self.current_speed:
@@ -205,6 +220,13 @@ class TaskRunner:
         self.returning = False
         self.stop_requested = False
         self.target_color = None
+        self.align_mode = "decide"
+        self.align_deadline = 0.0
+        self.align_wait_seq = 0
+        self.align_gain = NOMINAL_RATE_Y
+        self.align_pulse_duration = 0.0
+        self.align_pulse_direction = 0
+        self.align_pulse_start_y = 0.0
         self._clear_gesture()
         self._set_speed(0.0)
         self._set_status("running", "进入初始姿态2")
@@ -299,7 +321,7 @@ class TaskRunner:
             self.pose[1] = CLOSED
             if self.pose_sender is not None:
                 self.pose_sender(self.pose)
-            self._set_status("running", "夹爪已夹紧，1秒后进入 F1 中转")
+            self._set_status("running", "夹爪已夹紧，0.5秒后进入 F1 中转")
             self.deadline = time.monotonic() + STEP_DELAY
             self.phase = "post_grip_delay"
             return
@@ -346,25 +368,25 @@ class TaskRunner:
         elif name == "belt3":
             self.deadline = time.monotonic() + STEP_DELAY
             self.phase = "grip_wait"
-            self._set_status("running", "到达传送带3姿态，1秒后夹紧夹爪")
+            self._set_status("running", "到达传送带3姿态，0.5秒后夹紧夹爪")
         elif name == "f1":
             if self.returning:
                 self._move("camera", wait_after=0.0)
             else:
                 self.deadline = time.monotonic() + STEP_DELAY
                 self.phase = "waypoint_delay"
-                self._set_status("running", "到达 F1 中转，1秒后进入 F2 中转")
+                self._set_status("running", "到达 F1 中转，0.5秒后进入 F2 中转")
         elif name == "f2":
             if self.returning:
                 self._move("f1", wait_after=0.0)
             else:
                 self.deadline = time.monotonic() + STEP_DELAY
                 self.phase = "waypoint_delay"
-                self._set_status("running", "到达 F2 中转，1秒后进入释放姿态")
+                self._set_status("running", "到达 F2 中转，0.5秒后进入释放姿态")
         elif name == "release":
             self.deadline = time.monotonic() + STEP_DELAY
             self.phase = "release_wait"
-            self._set_status("running", "到达释放姿态，1秒后松开夹爪")
+            self._set_status("running", "到达释放姿态，0.5秒后松开夹爪")
 
     def _after_audio(self):
         name = self.next_phase
@@ -461,8 +483,16 @@ class TaskRunner:
             return
         self._set_speed(0.0)
         self.phase = "align"
+        self.align_mode = "decide"
+        self.align_pulse_duration = 0.0
+        self.align_pulse_direction = 0
         self._set_status("running", f"闭环调整{self.target_color}方块到传送带3点位")
         self._align_target()
+
+    def _begin_settle(self, now):
+        self.align_mode = "settle"
+        self.align_deadline = now + PULSE_SETTLE
+        self.align_wait_seq = self.detection_seq
 
     def _align_target(self):
         detection = self.detection_reader()
@@ -474,18 +504,68 @@ class TaskRunner:
         if not targets:
             self._set_speed(0.0)
             self.phase = "search"
+            self.align_mode = "decide"
+            self.align_pulse_duration = 0.0
+            self.align_pulse_direction = 0
             self._set_status("running", f"目标丢失，重新搜索{self.target_color}方块")
             return
         target = max(targets, key=lambda item: float(item.get("score", 0.0)))
         y = float(target["center"][1])
+        now = time.monotonic()
+
+        if self.align_mode == "coarse":
+            delta = y - BELT_3_Y
+            if abs(delta) > COARSE_ZONE_Y:
+                self._set_speed(-BELT_SPEED if delta > 0 else BELT_SPEED)
+                return
+            self._set_speed(0.0)
+            self.align_pulse_duration = 0.0
+            self.align_pulse_direction = 0
+            self._begin_settle(now)
+            return
+        if self.align_mode == "pulse":
+            if now < self.align_deadline:
+                return
+            self._set_speed(0.0)
+            self._begin_settle(now)
+            return
+        if self.align_mode == "settle":
+            if now < self.align_deadline or self.detection_seq <= self.align_wait_seq:
+                return
+            if self.align_pulse_duration > 0 and self.align_pulse_direction != 0:
+                moved = abs(y - self.align_pulse_start_y)
+                rate = moved / max(self.align_pulse_duration, PULSE_MIN)
+                rate = min(RATE_MAX, max(RATE_MIN, rate))
+                self.align_gain = 0.5 * self.align_gain + 0.5 * rate
+            self.align_pulse_duration = 0.0
+            self.align_pulse_direction = 0
+            self.align_mode = "decide"
+
         delta = y - BELT_3_Y
         if abs(delta) <= TARGET_TOLERANCE_Y:
             self._set_speed(0.0)
             self._set_status("running", "摆放完成，播放 product_received")
             self._play("product_received", "belt3")
             return
-        # Negative belt motion moves objects upward in the camera image.
-        self._set_speed(-BELT_SPEED if delta > 0 else BELT_SPEED)
+        direction = -1 if delta > 0 else 1
+        if abs(delta) > COARSE_ZONE_Y:
+            self.align_mode = "coarse"
+            self._set_speed(direction * BELT_SPEED)
+            self._set_status(
+                "running", f"粗调{self.target_color}方块到传送带3点位"
+            )
+            return
+        duration = abs(delta) / max(self.align_gain, RATE_MIN) * PULSE_GAIN
+        duration = min(PULSE_MAX, max(PULSE_MIN, duration))
+        self.align_mode = "pulse"
+        self.align_deadline = now + duration
+        self.align_pulse_duration = duration
+        self.align_pulse_direction = direction
+        self.align_pulse_start_y = y
+        self._set_speed(direction * BELT_SPEED)
+        self._set_status(
+            "running", f"微调{self.target_color}方块到传送带3点位"
+        )
 
     def close(self):
         if self.current_speed not in (None, 0.0):
