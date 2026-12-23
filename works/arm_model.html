@@ -345,6 +345,10 @@
   // Degrees per protocol unit. 0~1000 maps to 0~240 degrees.
   var UNIT = 0.24;
   var D = Math.PI / 180;
+  // The real wrist roll has a 90 degree mechanical offset: at 500 the jaws
+  // open across the arm plane (horizontal for conveyor poses), while around
+  // 125~145 they align with the arm pitch plane, as seen in the photos.
+  var ROLL_OFFSET = Math.PI / 2;
   var state = {};
   JOINTS.forEach(function (joint) { state[joint.id] = joint.initial; });
 
@@ -352,20 +356,20 @@
   scene.background = new THREE.Color(0x0b1017);
 
   var camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 1, 3000);
-  camera.position.set(460, 360, -260);
+  camera.position.set(287, 382, -421);
 
   var renderer = new THREE.WebGLRenderer({ antialias: true });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
   renderer.setSize(window.innerWidth, window.innerHeight);
   renderer.outputEncoding = THREE.sRGBEncoding;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.15;
+  renderer.toneMappingExposure = 1.05;
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
   document.body.appendChild(renderer.domElement);
 
   var controls = new THREE.OrbitControls(camera, renderer.domElement);
-  controls.target.set(30, 190, 40);
+  controls.target.set(64, 190, 56);
   controls.enableDamping = true;
   controls.dampingFactor = 0.08;
   controls.minDistance = 180;
@@ -373,9 +377,9 @@
   controls.maxPolarAngle = Math.PI * 0.495;
   controls.update();
 
-  scene.add(new THREE.HemisphereLight(0xcfe0ff, 0x152030, 0.85));
+  scene.add(new THREE.HemisphereLight(0xcfe0ff, 0x152030, 0.7));
 
-  var keyLight = new THREE.DirectionalLight(0xffffff, 1.6);
+  var keyLight = new THREE.DirectionalLight(0xffffff, 1.35);
   keyLight.position.set(220, 420, 260);
   keyLight.castShadow = true;
   keyLight.shadow.mapSize.set(2048, 2048);
@@ -390,9 +394,13 @@
   scene.add(keyLight);
   scene.add(keyLight.target);
 
-  var rimLight = new THREE.DirectionalLight(0x5f8fd6, 0.6);
+  var rimLight = new THREE.DirectionalLight(0x5f8fd6, 0.45);
   rimLight.position.set(-260, 220, -220);
   scene.add(rimLight);
+
+  var fillLight = new THREE.DirectionalLight(0xa9c4e6, 0.5);
+  fillLight.position.set(180, 260, -340);
+  scene.add(fillLight);
 
   // Draws one collision plane. The group's local +Z is the plane normal, so a
   // single transform covers the shadow catcher and the grid.
@@ -426,43 +434,234 @@
   });
 
   var mat = {
-    base: new THREE.MeshStandardMaterial({ color: 0x2f3a48, roughness: 0.55, metalness: 0.35 }),
-    link: new THREE.MeshStandardMaterial({ color: 0x5e93e8, roughness: 0.42, metalness: 0.28 }),
-    linkAlt: new THREE.MeshStandardMaterial({ color: 0x4676bf, roughness: 0.45, metalness: 0.3 }),
-    joint: new THREE.MeshStandardMaterial({ color: 0xe09a54, roughness: 0.4, metalness: 0.5 }),
-    finger: new THREE.MeshStandardMaterial({ color: 0xc8d3e2, roughness: 0.42, metalness: 0.35 }),
-    pad: new THREE.MeshStandardMaterial({ color: 0x202833, roughness: 0.7, metalness: 0.2 })
+    base: new THREE.MeshStandardMaterial({ color: 0x15181c, roughness: 0.55, metalness: 0.5 }),
+    bracket: new THREE.MeshStandardMaterial({ color: 0x171b20, roughness: 0.48, metalness: 0.55 }),
+    bracketAlt: new THREE.MeshStandardMaterial({ color: 0x0f1215, roughness: 0.52, metalness: 0.5 }),
+    servo: new THREE.MeshStandardMaterial({ color: 0x0a0c0e, roughness: 0.65, metalness: 0.2 }),
+    label: new THREE.MeshStandardMaterial({
+      color: 0x067cc2,
+      roughness: 0.42,
+      metalness: 0.12,
+      emissive: 0x021a2b,
+      emissiveIntensity: 0.3
+    }),
+    labelStripe: new THREE.MeshStandardMaterial({
+      color: 0x8fd2ff,
+      roughness: 0.45,
+      metalness: 0.1,
+      emissive: 0x0d2c40,
+      emissiveIntensity: 0.2
+    }),
+    screw: new THREE.MeshStandardMaterial({ color: 0xd2d8df, roughness: 0.26, metalness: 0.92 }),
+    hub: new THREE.MeshStandardMaterial({ color: 0x101317, roughness: 0.46, metalness: 0.62 }),
+    ring: new THREE.MeshStandardMaterial({ color: 0x8e979f, roughness: 0.34, metalness: 0.85 }),
+    finger: new THREE.MeshStandardMaterial({ color: 0x1465c0, roughness: 0.48, metalness: 0.22 }),
+    pad: new THREE.MeshStandardMaterial({ color: 0x0b0d0f, roughness: 0.9, metalness: 0.05 }),
+    wire: new THREE.MeshStandardMaterial({ color: 0x111417, roughness: 0.8, metalness: 0.1 })
   };
 
-  function box(length, width, depth, material) {
-    var mesh = new THREE.Mesh(new THREE.BoxGeometry(width, length, depth), material);
-    mesh.position.y = length / 2;
+  var SCREW_GEO = new THREE.CylinderGeometry(1, 1, 1, 12);
+
+  function boxMesh(width, height, depth, material) {
+    var mesh = new THREE.Mesh(new THREE.BoxGeometry(width, height, depth), material);
     mesh.castShadow = true;
     mesh.receiveShadow = true;
-    mesh.add(new THREE.LineSegments(
-      new THREE.EdgesGeometry(mesh.geometry),
-      new THREE.LineBasicMaterial({ color: 0x0a0f16, transparent: true, opacity: 0.45 })
-    ));
     return mesh;
   }
 
-  function jointPuck(radius, height, axis, material) {
-    var mesh = new THREE.Mesh(
-      new THREE.CylinderGeometry(radius, radius, height, 32),
-      material || mat.joint
-    );
+  function screwHead(radius, height, axis) {
+    var mesh = new THREE.Mesh(SCREW_GEO, mat.screw);
+    mesh.scale.set(radius, height, radius);
     if (axis === "z") mesh.rotation.x = Math.PI / 2;
     mesh.castShadow = true;
+    return mesh;
+  }
+
+  function addScrews(parent, positions, radius, height, axis) {
+    positions.forEach(function (position) {
+      var screw = screwHead(radius || 1.4, height || 0.9, axis || "z");
+      screw.position.set(position[0], position[1], position[2] || 0);
+      parent.add(screw);
+    });
+  }
+
+  function roundedRectPath(path, cx, cy, width, height, radius) {
+    var x0 = cx - width / 2;
+    var x1 = cx + width / 2;
+    var y0 = cy - height / 2;
+    var y1 = cy + height / 2;
+    var r = Math.min(radius, width / 2, height / 2);
+    path.moveTo(x0 + r, y0);
+    path.lineTo(x1 - r, y0);
+    path.quadraticCurveTo(x1, y0, x1, y0 + r);
+    path.lineTo(x1, y1 - r);
+    path.quadraticCurveTo(x1, y1, x1 - r, y1);
+    path.lineTo(x0 + r, y1);
+    path.quadraticCurveTo(x0, y1, x0, y1 - r);
+    path.lineTo(x0, y0 + r);
+    path.quadraticCurveTo(x0, y0, x0 + r, y0);
+    path.closePath();
+    return path;
+  }
+
+  // Extruded black bracket plate with rounded windows, matching the
+  // perforated side frames in the real arm photos.
+  function bracketPlate(length, width, thickness, holes, material) {
+    var shape = new THREE.Shape();
+    roundedRectPath(shape, 0, length / 2, width, length, 5);
+    holes.forEach(function (hole) {
+      var path = new THREE.Path();
+      roundedRectPath(
+        path, hole.x || 0, hole.y, hole.w, hole.h, hole.r || 4
+      );
+      shape.holes.push(path);
+    });
+    var geometry = new THREE.ExtrudeGeometry(shape, {
+      depth: thickness,
+      bevelEnabled: false,
+      curveSegments: 5
+    });
+    geometry.translate(0, 0, -thickness / 2);
+    var mesh = new THREE.Mesh(geometry, material || mat.bracket);
+    mesh.castShadow = true;
     mesh.receiveShadow = true;
     return mesh;
   }
 
-  // Static base plate.
-  var basePlate = new THREE.Mesh(new THREE.CylinderGeometry(30, 34, 6, 48), mat.base);
-  basePlate.position.y = 3;
+  function addPlateScrews(parent, width, thickness, ys) {
+    [-1, 1].forEach(function (sideZ) {
+      ys.forEach(function (y) {
+        [-1, 1].forEach(function (sideX) {
+          var screw = screwHead(1.3, 0.9, "z");
+          screw.position.set(
+            sideX * (width / 2 - 2.2), y, sideZ * (thickness / 2 + 0.45)
+          );
+          parent.add(screw);
+        });
+      });
+    });
+  }
+
+  // Black servo body with the cyan label band and silver corner screws seen
+  // in the photos. Width runs along X, length along Y, thickness along Z.
+  function servoModule(width, length, thickness, material) {
+    var group = new THREE.Group();
+    group.add(boxMesh(width, length, thickness, material || mat.servo));
+    var labelHeight = length * 0.72;
+    var labelWidth = width * 0.72;
+    [-1, 1].forEach(function (sideZ) {
+      var label = boxMesh(labelWidth, labelHeight, 0.7, mat.label);
+      label.position.z = sideZ * (thickness / 2 + 0.35);
+      group.add(label);
+      var stripe = boxMesh(labelWidth, 2.2, 0.82, mat.labelStripe);
+      stripe.position.set(
+        0, labelHeight / 2 - 3.5, sideZ * (thickness / 2 + 0.42)
+      );
+      group.add(stripe);
+      for (var i = 0; i < 2; i++) {
+        var bar = boxMesh(
+          labelWidth * (0.58 - i * 0.14), 1.4, 0.86, mat.labelStripe
+        );
+        bar.position.set(
+          -labelWidth * 0.08,
+          labelHeight / 2 - 8.5 - i * 3.6,
+          sideZ * (thickness / 2 + 0.45)
+        );
+        group.add(bar);
+      }
+      [-1, 1].forEach(function (sideX) {
+        [-1, 1].forEach(function (sideY) {
+          var screw = screwHead(1.1, 0.8, "z");
+          screw.position.set(
+            sideX * (width / 2 - 2.0),
+            sideY * (length / 2 - 2.0),
+            sideZ * (thickness / 2 + 0.45)
+          );
+          group.add(screw);
+        });
+      });
+    });
+    return group;
+  }
+
+  // Black circular joint horn with the five silver screws visible on each
+  // side of the real arm's joints.
+  function jointHub(radius, width, axis) {
+    var group = new THREE.Group();
+    var body = new THREE.Mesh(
+      new THREE.CylinderGeometry(radius, radius, width, 32), mat.hub
+    );
+    if (axis === "z") body.rotation.x = Math.PI / 2;
+    body.castShadow = true;
+    body.receiveShadow = true;
+    group.add(body);
+    [-1, 1].forEach(function (side) {
+      var cap = new THREE.Mesh(
+        new THREE.CylinderGeometry(radius * 0.72, radius * 0.72, 1.2, 24),
+        mat.bracketAlt
+      );
+      if (axis === "z") {
+        cap.rotation.x = Math.PI / 2;
+        cap.position.z = side * (width / 2 + 0.25);
+      } else {
+        cap.position.y = side * (width / 2 + 0.25);
+      }
+      cap.castShadow = true;
+      group.add(cap);
+      var positions = [[0, 0]];
+      for (var i = 0; i < 4; i++) {
+        var angle = Math.PI / 4 + i * Math.PI / 2;
+        positions.push([
+          Math.cos(angle) * radius * 0.52,
+          Math.sin(angle) * radius * 0.52
+        ]);
+      }
+      positions.forEach(function (position) {
+        var screw = screwHead(Math.max(1.2, radius * 0.14), 0.85, axis);
+        if (axis === "z") {
+          screw.position.set(
+            position[0], position[1], side * (width / 2 + 0.95)
+          );
+        } else {
+          screw.position.set(
+            position[0], side * (width / 2 + 0.95), position[1]
+          );
+        }
+        group.add(screw);
+      });
+    });
+    return group;
+  }
+
+  function cable(points, radius) {
+    var vectors = points.map(function (point) {
+      return new THREE.Vector3(point[0], point[1], point[2]);
+    });
+    var curve = new THREE.CatmullRomCurve3(vectors);
+    var mesh = new THREE.Mesh(
+      new THREE.TubeGeometry(curve, 24, radius || 1.2, 6, false),
+      mat.wire
+    );
+    mesh.castShadow = true;
+    return mesh;
+  }
+
+  // Static base plate with its ring of mounting screws.
+  var basePlate = new THREE.Mesh(
+    new THREE.CylinderGeometry(38, 40, 5, 48), mat.base
+  );
+  basePlate.position.y = 2.5;
   basePlate.castShadow = true;
   basePlate.receiveShadow = true;
   scene.add(basePlate);
+  for (var baseIndex = 0; baseIndex < 8; baseIndex++) {
+    var baseAngle = baseIndex * Math.PI / 4;
+    var baseScrew = screwHead(1.7, 1.0, "y");
+    baseScrew.position.set(
+      Math.cos(baseAngle) * 32, 5.5, Math.sin(baseAngle) * 32
+    );
+    scene.add(baseScrew);
+  }
 
   // The base plate is tilted by BASE_PITCH, and everything above it turns
   // with joint 6.
@@ -475,88 +674,232 @@
   baseYaw.name = "baseYaw";
   basePitch.add(baseYaw);
 
-  var turret = new THREE.Mesh(new THREE.CylinderGeometry(26, 29, 12, 48), mat.base);
-  turret.position.y = 12;
-  turret.castShadow = true;
-  turret.receiveShadow = true;
-  baseYaw.add(turret);
+  // Rotating turntable with its own screw circle.
+  var turntable = new THREE.Mesh(
+    new THREE.CylinderGeometry(31, 33, 5, 48), mat.base
+  );
+  turntable.position.y = 7.5;
+  turntable.castShadow = true;
+  turntable.receiveShadow = true;
+  baseYaw.add(turntable);
+  var bearingRing = new THREE.Mesh(
+    new THREE.TorusGeometry(31.5, 0.8, 8, 48), mat.ring
+  );
+  bearingRing.rotation.x = Math.PI / 2;
+  bearingRing.position.y = 5.2;
+  baseYaw.add(bearingRing);
+  for (var turnIndex = 0; turnIndex < 6; turnIndex++) {
+    var turnAngle = turnIndex * Math.PI / 3;
+    var turnScrew = screwHead(1.4, 0.9, "y");
+    turnScrew.position.set(
+      Math.cos(turnAngle) * 25, 10.2, Math.sin(turnAngle) * 25
+    );
+    baseYaw.add(turnScrew);
+  }
 
-  var ring = new THREE.Mesh(new THREE.TorusGeometry(28, 1.2, 8, 48), mat.joint);
-  ring.rotation.x = Math.PI / 2;
-  ring.position.y = 6.2;
-  baseYaw.add(ring);
+  // Base yaw servo and the bracket that carries the shoulder joint.
+  var baseServo = servoModule(24, 14, 24);
+  baseServo.position.set(0, 17, 0);
+  baseYaw.add(baseServo);
+  var baseHorn = new THREE.Mesh(
+    new THREE.CylinderGeometry(6.5, 6.5, 2.2, 24), mat.hub
+  );
+  baseHorn.position.y = 25.1;
+  baseHorn.castShadow = true;
+  baseYaw.add(baseHorn);
+  var baseHornScrew = screwHead(2.0, 1.0, "y");
+  baseHornScrew.position.y = 26.6;
+  baseYaw.add(baseHornScrew);
 
-  var neck = new THREE.Mesh(new THREE.CylinderGeometry(10, 12, 8, 24), mat.base);
-  neck.position.y = 22;
-  neck.castShadow = true;
-  neck.receiveShadow = true;
-  baseYaw.add(neck);
+  var shoulderBridge = boxMesh(20, 5.5, 16, mat.bracket);
+  shoulderBridge.position.set(LINK.baseToShoulder / 2 + 2, 24.6, 0);
+  baseYaw.add(shoulderBridge);
+  addScrews(baseYaw, [
+    [2, 24.6, 8.5], [7, 24.6, 8.5],
+    [2, 24.6, -8.5], [7, 24.6, -8.5]
+  ], 1.3, 0.9, "z");
 
-  var offset = new THREE.Mesh(new THREE.BoxGeometry(LINK.baseToShoulder, 10, 14), mat.base);
-  offset.position.set(LINK.baseToShoulder / 2, BASE_HEIGHT, 0);
-  offset.castShadow = true;
-  offset.receiveShadow = true;
-  baseYaw.add(offset);
-
-  // Joint 5: shoulder pitch. Value below 500 tilts inward, toward -X.
+  // Joint 5: shoulder pitch. Value below 508 tilts inward, toward -X.
   var shoulder = new THREE.Group();
   shoulder.name = "shoulder";
   shoulder.position.set(LINK.baseToShoulder, BASE_HEIGHT, 0);
   baseYaw.add(shoulder);
-  shoulder.add(jointPuck(11, 16, "z"));
-  shoulder.add(box(LINK.upperArm, 24, 15, mat.link));
+  shoulder.add(jointHub(12.5, 17, "z"));
 
-  // Joint 4: elbow. Value above 500 folds inward, toward -X.
+  var upperArm = bracketPlate(LINK.upperArm, 26, 11, [
+    { y: LINK.upperArm - 20, w: 16, h: 28, r: 5 },
+    { y: 28, w: 6.5, h: 11, r: 3 }
+  ]);
+  shoulder.add(upperArm);
+  addPlateScrews(shoulder, 26, 11, [14, 44, 66, 92]);
+  var elbowServo = servoModule(19, 31, 8.5);
+  elbowServo.position.set(0, LINK.upperArm - 20, 0);
+  shoulder.add(elbowServo);
+  shoulder.add(cable([
+    [12, 8, -8], [14, 30, -10], [13, 60, -10], [10, 86, -9], [5, 104, -6]
+  ], 1.5));
+
+  // Joint 4: elbow. Value above 508 folds inward, toward -X.
   var elbow = new THREE.Group();
   elbow.name = "elbow";
   elbow.position.y = LINK.upperArm;
   shoulder.add(elbow);
-  elbow.add(jointPuck(10, 15, "z"));
-  elbow.add(box(LINK.forearm, 20, 13, mat.linkAlt));
+  elbow.add(jointHub(11.5, 16, "z"));
+
+  var forearm = bracketPlate(LINK.forearm, 24, 10, [
+    { y: LINK.forearm - 18, w: 14.5, h: 24, r: 4.5 },
+    { y: 22, w: 5.5, h: 9, r: 2.5 }
+  ]);
+  elbow.add(forearm);
+  addPlateScrews(elbow, 24, 10, [12, 38, 60, 76]);
+  var wristPitchServo = servoModule(17, 27, 7.5);
+  wristPitchServo.position.set(0, LINK.forearm - 18, 0);
+  elbow.add(wristPitchServo);
+  elbow.add(cable([
+    [11, 7, -7], [13, 26, -9], [11, 52, -9], [7, 76, -6]
+  ], 1.4));
 
   // Joint 3: wrist pitch. Value below 500 folds down, toward -Y.
   var wristPitch = new THREE.Group();
   wristPitch.name = "wristPitch";
   wristPitch.position.y = LINK.forearm;
   elbow.add(wristPitch);
-  wristPitch.add(jointPuck(8.5, 13, "z"));
-  wristPitch.add(box(LINK.wristPitchToRoll, 16, 11, mat.link));
+  wristPitch.add(jointHub(10, 14, "z"));
 
-  // Joint 2: wrist roll around the link axis.
+  var wristLink = bracketPlate(LINK.wristPitchToRoll, 21, 9, [
+    { y: LINK.wristPitchToRoll - 17, w: 13, h: 21, r: 4 },
+    { y: 16, w: 5, h: 7, r: 2.5 }
+  ]);
+  wristPitch.add(wristLink);
+  addPlateScrews(wristPitch, 21, 9, [9, 30, 46, 58]);
+  var wristRollServo = servoModule(15, 24, 6.5);
+  wristRollServo.position.set(0, LINK.wristPitchToRoll - 17, 0);
+  wristPitch.add(wristRollServo);
+  wristPitch.add(cable([
+    [9.5, 6, -6.5], [11.5, 24, -8], [9.5, 44, -8], [6, 60, -5]
+  ], 1.3));
+
+  // Joint 2: wrist roll around the link axis. The real arm uses a stacked
+  // bearing ring here, so keep the silver rings and black hub.
   var wristRoll = new THREE.Group();
   wristRoll.name = "wristRoll";
   wristRoll.position.y = LINK.wristPitchToRoll;
   wristPitch.add(wristRoll);
-  wristRoll.add(jointPuck(10, 12, "y"));
-  wristRoll.add(box(LINK.rollToGripper, 12, 12, mat.linkAlt));
+  var rollBody = new THREE.Mesh(
+    new THREE.CylinderGeometry(12.5, 12.5, 9, 32), mat.hub
+  );
+  rollBody.castShadow = true;
+  rollBody.receiveShadow = true;
+  wristRoll.add(rollBody);
+  [-1, 1].forEach(function (side) {
+    var rollRing = new THREE.Mesh(
+      new THREE.TorusGeometry(12.8, 0.9, 8, 40), mat.ring
+    );
+    rollRing.rotation.x = Math.PI / 2;
+    rollRing.position.y = side * 3.6;
+    wristRoll.add(rollRing);
+  });
+  for (var rollIndex = 0; rollIndex < 4; rollIndex++) {
+    var rollAngle = rollIndex * Math.PI / 2 + Math.PI / 4;
+    var rollScrew = screwHead(1.4, 0.9, "y");
+    rollScrew.position.set(
+      Math.cos(rollAngle) * 8.5, 4.9, Math.sin(rollAngle) * 8.5
+    );
+    wristRoll.add(rollScrew);
+  }
 
-  // Joint 1: gripper. The jaws are a visual approximation of the real linkage.
+  var rollLink = bracketPlate(LINK.rollToGripper, 21, 10, [
+    { y: LINK.rollToGripper - 15, w: 13.5, h: 19, r: 4 }
+  ]);
+  wristRoll.add(rollLink);
+  addPlateScrews(wristRoll, 21, 10, [10, 24, 38, 47]);
+  var gripperServo = servoModule(16, 22, 7.5);
+  gripperServo.position.set(0, LINK.rollToGripper - 15, 0);
+  wristRoll.add(gripperServo);
+  wristRoll.add(cable([
+    [9.5, 5, -6.5], [10.5, 20, -7.5], [8.5, 36, -7.5], [5, 48, -5]
+  ], 1.2));
+
+  // Joint 1: gripper. Blue finger plates with a cut-out window, black
+  // linkage inside, and rubber pads, matching the photos.
   var gripper = new THREE.Group();
   gripper.position.y = LINK.rollToGripper;
   wristRoll.add(gripper);
-  gripper.add(jointPuck(10, 12, "y"));
 
-  var palm = new THREE.Mesh(new THREE.BoxGeometry(22, 12, 15), mat.base);
+  var gripperCollar = new THREE.Mesh(
+    new THREE.CylinderGeometry(9.5, 9.5, 7, 28), mat.hub
+  );
+  gripperCollar.castShadow = true;
+  gripperCollar.receiveShadow = true;
+  gripper.add(gripperCollar);
+
+  var palm = boxMesh(26, 13, 18, mat.bracket);
   palm.position.y = 2;
-  palm.castShadow = true;
-  palm.receiveShadow = true;
   gripper.add(palm);
+  addScrews(gripper, [
+    [9, 4, 9.5], [-9, 4, 9.5], [9, -1, 9.5], [-9, -1, 9.5],
+    [9, 4, -9.5], [-9, 4, -9.5], [9, -1, -9.5], [-9, -1, -9.5]
+  ], 1.3, 0.9, "z");
 
-  function makeFinger() {
-    var finger = box(LINK.finger, 7, 10, mat.finger);
-    var pad = new THREE.Mesh(new THREE.BoxGeometry(8, 10, 12), mat.pad);
-    pad.position.y = LINK.finger / 2 - 6;
-    pad.castShadow = true;
-    finger.add(pad);
-    return finger;
+  var horn = new THREE.Mesh(
+    new THREE.CylinderGeometry(4.5, 4.5, 11, 20), mat.bracketAlt
+  );
+  horn.rotation.x = Math.PI / 2;
+  horn.position.y = 4;
+  horn.castShadow = true;
+  gripper.add(horn);
+  addScrews(gripper, [[0, 4, 5.9], [0, 4, -5.9]], 1.6, 0.9, "z");
+
+  function makeFinger(side) {
+    var group = new THREE.Group();
+    var length = LINK.finger;
+    var shape = new THREE.Shape();
+    shape.moveTo(-4.5, 0);
+    shape.lineTo(4.5, 0);
+    shape.lineTo(5.5, 10);
+    shape.lineTo(5.5, 28);
+    shape.quadraticCurveTo(5.2, 46, 3.6, length);
+    shape.lineTo(-3.6, length);
+    shape.quadraticCurveTo(-5.2, 46, -5.5, 28);
+    shape.lineTo(-5.5, 10);
+    shape.closePath();
+    var hole = new THREE.Path();
+    hole.absarc(0, 39, 3.2, 0, Math.PI * 2, true);
+    shape.holes.push(hole);
+    var slot = new THREE.Path();
+    roundedRectPath(slot, 0, 15, 4.0, 12, 2.0);
+    shape.holes.push(slot);
+    var geometry = new THREE.ExtrudeGeometry(shape, {
+      depth: 8,
+      bevelEnabled: false,
+      curveSegments: 6
+    });
+    geometry.translate(0, 0, -4);
+    var plate = new THREE.Mesh(geometry, mat.finger);
+    plate.castShadow = true;
+    plate.receiveShadow = true;
+    group.add(plate);
+
+    var pad = boxMesh(2.2, 13, 8.4, mat.pad);
+    pad.position.set(side * 4.9, length - 11, 0);
+    group.add(pad);
+
+    var link = boxMesh(3.4, 17, 6.4, mat.bracketAlt);
+    link.position.set(0, 14, 0);
+    group.add(link);
+    addScrews(group, [
+      [0, 22, 4.6], [0, 22, -4.6],
+      [0, 7, 4.6], [0, 7, -4.6]
+    ], 1.3, 0.9, "z");
+    return group;
   }
 
   var jawLeft = new THREE.Group();
   var jawRight = new THREE.Group();
   jawLeft.name = "jawLeft";
   jawRight.name = "jawRight";
-  jawLeft.add(makeFinger());
-  jawRight.add(makeFinger());
+  jawLeft.add(makeFinger(1));
+  jawRight.add(makeFinger(-1));
   gripper.add(jawLeft);
   gripper.add(jawRight);
 
@@ -616,7 +959,7 @@
     ghostParts.shoulder.rotation.z = (508 - pose[5]) * UNIT * D;
     ghostParts.elbow.rotation.z = (pose[4] - 508) * UNIT * D;
     ghostParts.wristPitch.rotation.z = (500 - pose[3]) * UNIT * D;
-    ghostParts.wristRoll.rotation.y = (pose[2] - 500) * UNIT * D;
+    ghostParts.wristRoll.rotation.y = (pose[2] - 500) * UNIT * D + ROLL_OFFSET;
     var jaw = jawHalfAngle(pose[1]);
     ghostParts.jawLeft.rotation.z = jaw;
     ghostParts.jawRight.rotation.z = -jaw;
@@ -634,7 +977,7 @@
     var t5 = (508 - pose[5]) * UNIT * D;
     var t4 = t5 + (pose[4] - 508) * UNIT * D;
     var t3 = t4 + (500 - pose[3]) * UNIT * D;
-    var roll = (pose[2] - 500) * UNIT * D;
+    var roll = (pose[2] - 500) * UNIT * D + ROLL_OFFSET;
     var yaw = (pose[6] - 500) * UNIT * D;
     var cosYaw = Math.cos(yaw);
     var sinYaw = Math.sin(yaw);
@@ -721,9 +1064,10 @@
     shoulder.rotation.z = (508 - state[5]) * UNIT * D;
     elbow.rotation.z = (state[4] - 508) * UNIT * D;
     wristPitch.rotation.z = (500 - state[3]) * UNIT * D;
-    // Joint 2 increases counterclockwise per the test, but the viewing
-    // direction was not recorded, so this sign is a model assumption.
-    wristRoll.rotation.y = (state[2] - 500) * UNIT * D;
+    // Joint 2 increases counterclockwise per the test. The real wrist has a
+    // fixed 90 degree mechanical offset, so 500 opens the jaws across the arm
+    // plane for conveyor poses and 125~145 aligns them with the arm plane.
+    wristRoll.rotation.y = (state[2] - 500) * UNIT * D + ROLL_OFFSET;
     var jaw = jawHalfAngle(state[1]);
     jawLeft.rotation.z = jaw;
     jawRight.rotation.z = -jaw;
