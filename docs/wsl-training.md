@@ -183,15 +183,21 @@ $VENV/bin/python tools/preview_detection.py --model-dir <save_dir>/inference \
 `arm_client.py` 可复用同一套检测实现，把摄像头画面和标注上传到 `arm_server.py`，网页通过 MJPEG 显示。客户端需安装 `deploy` 依赖组，并可访问摄像头和导出模型目录。服务器只缓存最新 JPEG，不写入磁盘。
 
 ```bash
+cp works/.env.example works/.env
+# 编辑 works/.env，填入默认服务器、摄像头和模型目录
+
 # 操作端
 python works/arm_server.py --host 0.0.0.0
 
 # AIBOX 端，模型目录应指向包含 model.pdmodel 的导出目录
+python works/arm_client.py --serial /dev/ttyUSB0
+
+# 临时覆盖 .env 中的默认值
 python works/arm_client.py --server <server-ip> --serial /dev/ttyUSB0 \\
   --model-dir <model-dir> --camera /dev/deepCamera
 ```
 
-省略 `--model-dir` 时不启动目标检测和摄像头采集，机械臂与传送带功能照常运行。可用 `--device GPU` 选择 GPU 推理，`--threads` 设置 CPU 线程数，`--threshold` 覆盖模型默认置信度阈值。
+`works/arm_client.py` 从 `works/.env` 读取 `ARM_SERVER`、`ARM_CAMERA`、`ARM_MODEL_DIR`，模板见 `works/.env.example`。命令行参数优先于 `.env`，同名环境变量也优先于 `.env`。这三项中任意一项在 `.env` 和命令行中都缺失时，客户端启动会报错。服务器地址未包含端口时，需要在 `.env` 的 `ARM_SERVER` 中写明端口，或通过 `--port` 指定。可用 `--device GPU` 选择 GPU 推理，`--threads` 设置 CPU 线程数，`--threshold` 覆盖模型默认置信度阈值。
 
 接入其他模型或应用时需注意以下三点：
 

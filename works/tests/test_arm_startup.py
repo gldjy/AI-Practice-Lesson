@@ -3,8 +3,10 @@
 import contextlib
 import io
 import json
+import os
 import struct
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -518,10 +520,15 @@ class StartupTests(unittest.TestCase):
     def test_far_pose_requires_force_even_with_interactive_confirmation(self):
         far = dict(DEFAULT_POSE)
         far[3] = 200
+        defaults = [
+            "--server", "http://127.0.0.1:8000",
+            "--camera", "0",
+            "--model-dir", "model",
+        ]
         for flags in ([], ["--yes"]):
             with (
                 self.subTest(flags=flags),
-                patch.object(sys, "argv", ["arm_client.py"] + flags),
+                patch.object(sys, "argv", ["arm_client.py"] + defaults + flags),
                 patch.object(arm_client, "wait_for_pose", return_value=far),
                 patch("builtins.input", return_value="y") as prompt,
                 patch.object(arm_client, "run_arm") as run,
@@ -529,6 +536,68 @@ class StartupTests(unittest.TestCase):
                 self.assertEqual(arm_client.main(), 1)
                 prompt.assert_not_called()
                 run.assert_not_called()
+
+    def test_missing_client_defaults_report_error(self):
+        missing_file = Path(__file__).resolve().parent / ".env.missing"
+        with (
+            patch.object(sys, "argv", ["arm_client.py"]),
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(arm_client, "ENV_FILE", missing_file),
+            contextlib.redirect_stderr(io.StringIO()) as stderr,
+            self.assertRaises(SystemExit) as caught,
+        ):
+            arm_client.main()
+        self.assertNotEqual(caught.exception.code, 0)
+        for name in ("ARM_SERVER", "ARM_CAMERA", "ARM_MODEL_DIR"):
+            self.assertIn(name, stderr.getvalue())
+
+    def test_env_file_supplies_client_defaults(self):
+        with tempfile.TemporaryDirectory() as temp:
+            env_path = Path(temp) / ".env"
+            env_path.write_text(
+                "ARM_SERVER=http://127.0.0.1:8000\n"
+                "ARM_CAMERA=0\n"
+                "ARM_MODEL_DIR=/models/test\n",
+                encoding="utf-8",
+            )
+            with (
+                patch.object(sys, "argv", ["arm_client.py", "--dry-run"]),
+                patch.dict(os.environ, {}, clear=True),
+                patch.object(arm_client, "ENV_FILE", env_path),
+                patch.object(
+                    arm_client, "wait_for_pose", return_value=DEFAULT_POSE
+                ) as wait,
+                patch.object(arm_client, "run_dry"),
+            ):
+                self.assertEqual(arm_client.main(), 0)
+                self.assertEqual(os.environ["ARM_CAMERA"], "0")
+                self.assertEqual(os.environ["ARM_MODEL_DIR"], "/models/test")
+            wait.assert_called_once_with("http://127.0.0.1:8000")
+
+    def test_cli_overrides_env_file(self):
+        with tempfile.TemporaryDirectory() as temp:
+            env_path = Path(temp) / ".env"
+            env_path.write_text(
+                "ARM_SERVER=http://127.0.0.1:8000\n"
+                "ARM_CAMERA=0\n"
+                "ARM_MODEL_DIR=/models/test\n",
+                encoding="utf-8",
+            )
+            with (
+                patch.object(
+                    sys,
+                    "argv",
+                    ["arm_client.py", "--server", "http://10.0.0.2:9000", "--dry-run"],
+                ),
+                patch.dict(os.environ, {}, clear=True),
+                patch.object(arm_client, "ENV_FILE", env_path),
+                patch.object(
+                    arm_client, "wait_for_pose", return_value=DEFAULT_POSE
+                ) as wait,
+                patch.object(arm_client, "run_dry"),
+            ):
+                self.assertEqual(arm_client.main(), 0)
+            wait.assert_called_once_with("http://10.0.0.2:9000")
 
 
 class BuildRowsTests(unittest.TestCase):

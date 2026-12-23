@@ -3,20 +3,20 @@
 Mirrors the pose published by arm_server.py to the physical arm.
 
 Run on the kit:
-    python arm_client.py --server 127.0.0.1 --port 8000 --serial /dev/ttyUSB0
+    python arm_client.py --serial /dev/ttyUSB0
 
-Enable camera detection preview:
-    python arm_client.py --server 192.168.1.10 --serial /dev/ttyUSB0 \\
-        --model-dir /opt/models/fivecubes/inference/model --camera /dev/deepCamera
+Defaults for --server, --camera and --model-dir are read from works/.env
+(see works/.env.example). Command-line flags override those values.
 
 Test the network side without hardware:
-    python arm_client.py --server 127.0.0.1 --dry-run
+    python arm_client.py --dry-run
 """
 
 import argparse
 import importlib.util
 import json
 import math
+import os
 from pathlib import Path
 import threading
 import time
@@ -24,6 +24,40 @@ from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 from arm_params import VENDOR_STAND, format_pose, normalize_pose
+
+
+ENV_FILE = Path(__file__).resolve().parent / ".env"
+
+
+def load_env_file(path=None):
+    """Loads KEY=VALUE pairs from a .env file without overriding environment."""
+    if path is None:
+        path = ENV_FILE
+    try:
+        lines = Path(path).read_text(encoding="utf-8-sig").splitlines()
+    except FileNotFoundError:
+        return
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        if key:
+            os.environ.setdefault(key, value)
+
+
+def option_or_env(cli_value, env_name):
+    """Returns the trimmed CLI value or falls back to the environment."""
+    value = cli_value if cli_value is not None else os.environ.get(env_name, "")
+    return value.strip()
 
 
 class ServicePoller:
@@ -79,6 +113,10 @@ def normalize_base(server, port):
         raise ValueError(f"无效的服务器地址: {server}")
     scheme = parsed.scheme or "http"
     actual_port = parsed.port or port
+    if actual_port is None:
+        raise ValueError(
+            f"服务器地址缺少端口，请使用 --port 或在地址中包含端口: {server}"
+        )
     return f"{scheme}://{parsed.hostname}:{actual_port}"
 
 
@@ -608,9 +646,10 @@ def run_arm(args, base, target_pose):
 
 
 def main():
+    load_env_file()
     parser = argparse.ArgumentParser(description="把 arm_server.py 的姿态同步到实体机械臂")
-    parser.add_argument("--server", default="127.0.0.1", help="服务器主机或完整地址")
-    parser.add_argument("--port", type=int, default=8000, help="服务器未指定端口时使用")
+    parser.add_argument("--server", help="服务器主机或完整地址，默认读取 ARM_SERVER")
+    parser.add_argument("--port", type=int, help="服务器未指定端口时使用")
     parser.add_argument("--serial", default="/dev/ttyUSB0", help="机械臂串口")
     parser.add_argument("--rate", type=float, default=10.0, help="轮询频率 Hz，默认 10")
     parser.add_argument(
@@ -622,14 +661,35 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="不打开串口，只打印姿态")
     parser.add_argument("--yes", action="store_true", help="跳过启动确认")
     parser.add_argument("--trace-serial", action="store_true", help="打印实际发送的串口帧")
-    parser.add_argument("--model-dir", help="PaddleDetection 导出模型目录，启用摄像头检测预览")
-    parser.add_argument("--camera", default="/dev/deepCamera", help="摄像头设备或视频流地址")
+    parser.add_argument(
+        "--model-dir", help="PaddleDetection 导出模型目录，默认读取 ARM_MODEL_DIR"
+    )
+    parser.add_argument("--camera", help="摄像头设备或视频流地址，默认读取 ARM_CAMERA")
     parser.add_argument("--device", default="CPU", choices=["CPU", "GPU"], help="检测设备")
     parser.add_argument("--threads", type=int, default=4, help="CPU 推理线程数")
     parser.add_argument("--threshold", type=float, default=None, help="检测置信度阈值")
     parser.add_argument("--preview-quality", type=int, default=80, help="预览 JPEG 质量 1~100")
     parser.add_argument("--force-start", action="store_true", help="允许从远离安全 stand 的姿态启动（危险）")
     args = parser.parse_args()
+
+    args.server = option_or_env(args.server, "ARM_SERVER")
+    args.camera = option_or_env(args.camera, "ARM_CAMERA")
+    args.model_dir = option_or_env(args.model_dir, "ARM_MODEL_DIR")
+    missing = [
+        name
+        for name, value in (
+            ("--server / ARM_SERVER", args.server),
+            ("--camera / ARM_CAMERA", args.camera),
+            ("--model-dir / ARM_MODEL_DIR", args.model_dir),
+        )
+        if not value
+    ]
+    if missing:
+        parser.error(
+            "缺少客户端配置: "
+            + ", ".join(missing)
+            + "；请在 works/.env 中设置或通过命令行传入"
+        )
 
     if args.rate <= 0:
         parser.error("--rate 必须大于 0")

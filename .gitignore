@@ -5,3 +5,4 @@ output.*
 .venv/
 bbox.json
 works/.data/
+works/.env
