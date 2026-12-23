@@ -34,6 +34,12 @@ panel = [
     "pyserial>=3.5",
 ]
 
+# Client voice prompts and microphone capture for the sorting task.
+voice = [
+    "pygame>=2.5",
+    "pyaudio>=0.2.14",
+]
+
 # Training, evaluation and export.
 train = [
     { include-group = "deploy" },

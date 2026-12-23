@@ -6,7 +6,8 @@ Run on the kit:
     python arm_client.py --serial /dev/ttyUSB0
 
 Defaults for --server, --camera and --model-dir are read from works/.env
-(see works/.env.example). Command-line flags override those values.
+(see works/.env.example). Command-line flags override those values. Voice
+playback and ASR read ASR_URL, ASR_API_KEY and AUDIO_INPUT_DEVICE from .env.
 
 Test the network side without hardware:
     python arm_client.py --dry-run
@@ -24,6 +25,7 @@ from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 from arm_params import VENDOR_STAND, format_pose, normalize_pose
+from voice import VoiceService
 
 
 ENV_FILE = Path(__file__).resolve().parent / ".env"
@@ -488,6 +490,7 @@ def run_arm(args, base, target_pose):
     reset_on_exit = False
     control_started = False
     poller = None
+    task_runner = None
     try:
         heart_thread.start()
         if detection_thread is not None:
@@ -509,7 +512,6 @@ def run_arm(args, base, target_pose):
         trans_speed = 0.0
         trans_seq = None
         trans_lost = False
-        task_runner = None
         task_command = None
         poller = ServicePoller(base)
         poller.start()
@@ -527,16 +529,33 @@ def run_arm(args, base, target_pose):
                             send_task_status(base, "error", "启动分拣任务需要 --model-dir 检测模型")
                             task_command = None
                         else:
-                            from task_pick import RemoteTaskState, TaskRunner
+                            voice = None
+                            try:
+                                from task_pick import RemoteTaskState, TaskRunner
 
-                            task_runner = TaskRunner(
-                                uart,
-                                RemoteTaskState(base),
-                                lambda pose: publish_pose(base, pose),
-                                poller.task_snapshot,
-                                initial_pose=last,
-                            )
-                            task_runner.start()
+                                voice = VoiceService.from_env()
+                                task_runner = TaskRunner(
+                                    uart,
+                                    RemoteTaskState(base),
+                                    lambda pose: publish_pose(base, pose),
+                                    poller.task_snapshot,
+                                    initial_pose=last,
+                                    voice=voice,
+                                )
+                                task_runner.start()
+                            except Exception as exc:
+                                task_command = None
+                                if task_runner is not None:
+                                    task_runner.close()
+                                    task_runner = None
+                                elif voice is not None:
+                                    voice.close()
+                                try:
+                                    send_task_status(
+                                        base, "error", f"启动分拣任务失败: {exc}"
+                                    )
+                                except Exception:
+                                    pass
                     elif command == "stop" and task_runner is not None:
                         task_runner.stop()
                     elif command == "stop":
@@ -546,6 +565,7 @@ def run_arm(args, base, target_pose):
                     if task_runner.phase == "idle":
                         if task_runner.pose is not None:
                             last = dict(task_runner.pose)
+                        task_runner.close()
                         task_runner = None
                         task_command = None
             except Exception as exc:
@@ -556,6 +576,7 @@ def run_arm(args, base, target_pose):
                         send_task_status(base, "error", str(exc))
                     except Exception:
                         pass
+                    task_runner.close()
                     task_runner = None
                     task_command = None
 
@@ -638,6 +659,8 @@ def run_arm(args, base, target_pose):
             detection_stopped.set()
             if poller is not None:
                 poller.stop()
+            if task_runner is not None:
+                task_runner.close()
             uart.close()
             if heart_thread.ident is not None:
                 heart_thread.join(timeout=1.5)

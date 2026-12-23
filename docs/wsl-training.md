@@ -205,6 +205,16 @@ python works/arm_client.py --server <server-ip> --serial /dev/ttyUSB0 \\
 2. 静态 shape 导出会将输入尺寸固定在模型中，NMS 输出位于输入尺寸坐标系，需要按原图尺寸与输入尺寸的比例还原。
 3. 类别名应从 `infer_cfg.yml` 读取，不应硬编码，否则更换数据集时需要修改代码。
 
+### 6.4 语音分拣任务
+
+客户端语音播放和录音使用 `voice` 依赖组，包含 `pygame` 与 `pyaudio`。AIBOX 端可执行 `uv sync --group deploy --group voice` 安装检测和语音依赖。Linux 若缺少 PortAudio，需要先安装系统包，并确认麦克风设备可用。
+
+在 `works/.env` 中配置 `ASR_URL` 和 `ASR_API_KEY`，模板见 `works/.env.example`。可选配置 `AUDIO_INPUT_DEVICE` 指定录音设备号，默认值为 `1`，留空时使用系统默认输入设备。DeepSeek ASR 接口接收 16 位 PCM WAV，客户端在提示音播放完后录制 1.8 秒单声道 16 kHz 音频并上传，识别文本匹配黄色、绿色、蓝色、红色、橙色、紫色六种颜色词。
+
+网页启动分拣任务后，机械臂进入初始姿态 2，1 秒后进入俯瞰摄像姿态 3，播放 `unit_ready` 后开始录音。识别成功播放 `new_product_options`，未匹配或识别失败播放 `on_hold`，等待手势传感器触发后重新播放 `unit_ready`。搜索与对准只处理指定颜色的方块，通过 `-0.016`、`0`、`0.016` 三档传送带速度闭环把目标移到传送带 3 点位。完成后播放 `product_received`，进入传送带 3 姿态夹取，按 1 秒间隔经过 F1、F2、释放姿态，松开后播放 `mission_accomplished`，再经 F2、F1 返回俯瞰摄像姿态。
+
+缺少 `ASR_URL` 或 `ASR_API_KEY` 时，启动分拣任务会在网页任务状态中报错；音频设备、依赖或 ASR 请求异常也会写入任务状态。`.env` 已被忽略，不要提交真实 API Key。
+
 ## 7 排障指南
 
 报错文本保持原文，便于直接搜索。
