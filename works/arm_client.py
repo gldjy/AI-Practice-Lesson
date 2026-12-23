@@ -26,6 +26,50 @@ from urllib.request import Request, urlopen
 from arm_params import VENDOR_STAND, format_pose, normalize_pose
 
 
+class ServicePoller:
+    """Polls task and conveyor endpoints without blocking the UART loop."""
+
+    def __init__(self, base):
+        self.base = base
+        self.lock = threading.Lock()
+        self.task = {}
+        self.trans = None
+        self.stopped = threading.Event()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def stop(self):
+        self.stopped.set()
+
+    def task_snapshot(self):
+        with self.lock:
+            return dict(self.task)
+
+    def trans_snapshot(self):
+        with self.lock:
+            return self.trans
+
+    def _run(self):
+        while not self.stopped.is_set():
+            try:
+                task = fetch_task(self.base)
+                with self.lock:
+                    self.task = task
+            except Exception:
+                with self.lock:
+                    self.task = {}
+            try:
+                trans = fetch_trans_speed(self.base)
+                with self.lock:
+                    self.trans = trans
+            except Exception:
+                with self.lock:
+                    self.trans = None
+            self.stopped.wait(0.2)
+
+
 def normalize_base(server, port):
     """Turns a host or URL from --server into a http(s) base URL."""
     if "://" not in server:
@@ -39,6 +83,7 @@ def normalize_base(server, port):
 
 
 FETCH_TIMEOUT = 5.0
+SERVICE_TIMEOUT = 0.5
 RETRY_DELAY = 0.2
 
 
@@ -52,7 +97,7 @@ def fetch_pose(base, timeout=FETCH_TIMEOUT):
     return normalize_pose(raw)
 
 
-def fetch_trans_speed(base, timeout=FETCH_TIMEOUT):
+def fetch_trans_speed(base, timeout=1.0):
     """Reads the current non-persistent conveyor speed command."""
     with urlopen(base + "/api/trans", timeout=timeout) as response:
         if response.status != 200:
@@ -65,9 +110,14 @@ def fetch_trans_speed(base, timeout=FETCH_TIMEOUT):
     return speed, seq
 
 
-def fetch_task(base, timeout=FETCH_TIMEOUT):
+def fetch_task(base, timeout=SERVICE_TIMEOUT):
     with urlopen(base + "/api/task", timeout=timeout) as response:
-        return json.load(response)
+        if response.status != 200:
+            raise RuntimeError(f"HTTP {response.status}")
+        payload = json.load(response)
+    if not isinstance(payload, dict):
+        raise ValueError("任务接口返回格式错误")
+    return payload
 
 
 def send_task_status(base, state, message):
@@ -103,7 +153,7 @@ def publish_pose(base, pose):
         pass
 
 
-    def detection_loop(args, base, stopped):
+def detection_loop(args, base, stopped):
     """Runs the shared preview detector and publishes annotated JPEG frames."""
     import cv2
 
@@ -391,41 +441,45 @@ def run_arm(args, base, target_pose):
     heart_thread = threading.Thread(target=heartbeat, args=(uart, stopped), daemon=True)
     detection_stopped = threading.Event()
     detection_thread = None
-    if args.model_dir:
+    if getattr(args, "model_dir", None):
         detection_thread = threading.Thread(
             target=run_detection,
             args=(args, base, detection_stopped),
             daemon=True,
         )
     reset_on_exit = False
+    control_started = False
+    poller = None
     try:
         heart_thread.start()
         if detection_thread is not None:
             detection_thread.start()
-        uart.setTransSpeed(0.0)
         stand_pose = initialize_arm(uart)
+        uart.setTransSpeed(0.0)
 
         print(f"[Info] 调整到 server 姿态: {format_pose(target_pose)}", flush=True)
         apply_pose(uart, target_pose, stand_pose)
         last = target_pose
         reset_on_exit = True
+        control_started = True
         lost = False
         delay = 1.0 / args.rate
         last_change = time.monotonic()
         pending_resync = False
         print(f"[Info] 等待网页姿态更新: {base}/api/pose", flush=True)
         print(f"[Info] 等待网页传送带指令: {base}/api/trans", flush=True)
-        uart.setTransSpeed(0.0)
         trans_speed = 0.0
         trans_seq = None
         trans_lost = False
         task_runner = None
         task_command = None
+        poller = ServicePoller(base)
+        poller.start()
 
         while True:
             check_uart(uart)
             try:
-                task_data = fetch_task(base)
+                task_data = poller.task_snapshot()
                 command = task_data.get("command")
                 if command in ("start", "stop") and command != task_command:
                     acknowledge_task(base)
@@ -441,12 +495,14 @@ def run_arm(args, base, target_pose):
                                 uart,
                                 RemoteTaskState(base),
                                 lambda pose: publish_pose(base, pose),
-                                lambda: fetch_task(base),
+                                poller.task_snapshot,
                                 initial_pose=last,
                             )
                             task_runner.start()
                     elif command == "stop" and task_runner is not None:
                         task_runner.stop()
+                    elif command == "stop":
+                        send_task_status(base, "idle", "任务已停止")
                 if task_runner is not None:
                     task_runner.tick()
                     if task_runner.phase == "idle":
@@ -469,8 +525,16 @@ def run_arm(args, base, target_pose):
                 time.sleep(BUSY_DELAY)
                 continue
 
-            try:
-                desired_speed, current_trans_seq = fetch_trans_speed(base)
+            desired = poller.trans_snapshot()
+            if desired is None:
+                if not trans_lost:
+                    print("[Warning] 传送带控制服务器不可用，传送带已停止")
+                    trans_lost = True
+                if trans_speed != 0.0:
+                    uart.setTransSpeed(0.0)
+                    trans_speed = 0.0
+            else:
+                desired_speed, current_trans_seq = desired
                 if trans_lost:
                     print("[Info] 传送带控制服务器已恢复")
                     trans_lost = False
@@ -479,13 +543,6 @@ def run_arm(args, base, target_pose):
                     trans_speed = desired_speed
                     trans_seq = current_trans_seq
                     print(f"[Trans] {trans_speed:.3f} m/s", flush=True)
-            except Exception as exc:
-                if not trans_lost:
-                    print(f"[Warning] 传送带控制服务器不可用，传送带已停止: {exc}")
-                    trans_lost = True
-                if trans_speed != 0.0:
-                    uart.setTransSpeed(0.0)
-                    trans_speed = 0.0
             if uart.getArmActionsBusy():
                 # Wait for the running group; the server keeps the newest
                 # pose, so polling again now would only waste requests.
@@ -534,13 +591,15 @@ def run_arm(args, base, target_pose):
                 uart.stop(0, 0)
             else:
                 print("[Info] 初始化中断或通信异常，关闭串口。")
-                if uart.running and uart.io_error is None:
+                if control_started and uart.running and uart.io_error is None:
                     uart.setTransSpeed(0.0)
         except Exception as exc:
             print(f"[Warning] 关闭串口时出错: {exc}")
         finally:
             stopped.set()
             detection_stopped.set()
+            if poller is not None:
+                poller.stop()
             uart.close()
             if heart_thread.ident is not None:
                 heart_thread.join(timeout=1.5)

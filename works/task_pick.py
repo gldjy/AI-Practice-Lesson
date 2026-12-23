@@ -1,9 +1,9 @@
 #!/usr/bin/env python
 """Closed-loop yellow-cube sorting task and its hard-coded taught poses."""
 
+import json
 import threading
 import time
-import json
 from urllib.request import Request, urlopen
 
 
@@ -16,6 +16,7 @@ BELT_2_Y = 0.30
 BELT_3_Y = 0.55
 BELT_4_Y = 0.80
 TARGET_TOLERANCE_Y = 0.025
+DETECTION_MAX_AGE = 1.5
 
 POSE_INITIAL_2 = {1: 575, 2: 500, 3: 500, 4: 508, 5: 508, 6: 490}
 POSE_OVERHEAD_CAMERA_3 = {1: OPEN, 2: 500, 3: 291, 4: 584, 5: 430, 6: 508}
@@ -49,26 +50,6 @@ class TaskState:
         with self.lock:
             return dict(self.status)
 
-    def command(self, command):
-        if command not in ("start", "stop"):
-            raise ValueError("任务命令必须是 start 或 stop")
-        with self.lock:
-            if command == "start" and self.status["state"] in ("running", "stopping"):
-                return dict(self.status)
-            self.request = command
-            self.status = {
-                "state": "starting" if command == "start" else "stopping",
-                "message": "任务正在启动" if command == "start" else "正在停止任务",
-                "seq": self.status["seq"] + 1,
-            }
-            return dict(self.status)
-
-    def take_request(self):
-        with self.lock:
-            request = self.request
-            self.request = "idle"
-            return request
-
     def payload(self):
         with self.lock:
             return {**self.status, "command": self.request}
@@ -100,9 +81,17 @@ class TaskState:
         with self.lock:
             if command not in ("start", "stop"):
                 raise ValueError("任务命令必须是 start 或 stop")
-            if command == "start" and self.status["state"] in ("starting", "running", "stopping"):
+            if command == "start" and self.status["state"] in (
+                "starting",
+                "running",
+                "stopping",
+            ):
                 return dict(self.status)
-            if command == "stop" and self.status["state"] in ("idle", "complete", "error"):
+            if command == "stop" and self.status["state"] in (
+                "idle",
+                "complete",
+                "error",
+            ):
                 return dict(self.status)
             self.request = command
             self.status = {
@@ -140,7 +129,6 @@ class TaskRunner:
         self.detection_reader = detection_reader
         self.phase = "initial"
         self.deadline = 0.0
-        self.target_id = None
         self.pose = dict(initial_pose) if initial_pose is not None else None
         self.stopping = False
         self.returning = False
@@ -149,6 +137,8 @@ class TaskRunner:
         self.current_speed = None
         self.last_status = None
         self.stop_requested = False
+        self.detection_seq = 0
+        self.detection_seen = 0.0
 
     def _set_speed(self, speed):
         if speed != self.current_speed:
@@ -163,6 +153,7 @@ class TaskRunner:
     def start(self):
         self.stopping = False
         self.returning = False
+        self.stop_requested = False
         self._set_speed(0.0)
         self._set_status("running", "进入初始姿态2")
         self._move("initial", wait_after=2.0)
@@ -175,6 +166,9 @@ class TaskRunner:
 
     def _move(self, name, wait_after=0.0):
         target = dict(WAYPOINTS[name])
+        if self.returning and self.pose is not None and self.pose.get(1) == OPEN:
+            # Keep the gripper open while retracing F2 -> F1 -> camera.
+            target[1] = OPEN
         self.uart.setArmActions(self._rows(self.pose or target, target))
         self.pose = target
         if self.pose_sender is not None:
@@ -187,10 +181,14 @@ class TaskRunner:
 
     @staticmethod
     def _rows(start, end):
-        steps = max(1, max(abs(end[j] - start[j]) for j in range(1, 7)) // 40 + 1)
+        largest = max(abs(end[j] - start[j]) for j in range(1, 7))
+        steps = max(1, (largest + 39) // 40)
         count = min(10, steps + 1)
         return tuple(
-            tuple(start[j] + round((end[j] - start[j]) * i / (count - 1)) for j in range(1, 7))
+            tuple(
+                start[j] + round((end[j] - start[j]) * i / (count - 1))
+                for j in range(1, 7)
+            )
             + (0,)
             for i in range(count)
         )
@@ -200,6 +198,10 @@ class TaskRunner:
             if self.uart.getArmActionsBusy():
                 return
             self.stop_requested = False
+            self._move("camera", wait_after=0.0)
+            return
+        if self.stopping and self.phase in ("search", "align"):
+            self._set_speed(0.0)
             self._move("camera", wait_after=0.0)
             return
         if self.phase == "move_wait":
@@ -215,67 +217,56 @@ class TaskRunner:
                 return
             self._after_waypoint()
             return
-        if self.phase == "stop_wait":
-            if self.uart.getArmActionsBusy():
-                return
-            self._set_status("idle", "任务已停止，机械臂在俯瞰摄像姿态")
-            self.phase = "idle"
-            return
         if self.phase == "search":
             self._search_target()
         elif self.phase == "align":
             self._align_target()
-        elif self.phase == "grip_wait" and time.monotonic() >= self.deadline:
+        elif self.phase == "grip_wait":
+            if time.monotonic() < self.deadline:
+                return
             self.uart.setArmAngle(1, CLOSED)
             self.pose[1] = CLOSED
             if self.pose_sender is not None:
                 self.pose_sender(self.pose)
-            self._move("f1")
-        elif self.phase == "waypoint_delay" and time.monotonic() >= self.deadline:
+            self._set_status("running", "夹爪已夹紧，2秒后进入 F1 中转")
+            self.deadline = time.monotonic() + 2.0
+            self.phase = "post_grip_delay"
+        elif self.phase == "post_grip_delay":
+            if time.monotonic() >= self.deadline:
+                self._move("f1", wait_after=0.0)
+        elif self.phase == "waypoint_delay":
+            if time.monotonic() < self.deadline:
+                return
             if self.next_phase == "f1":
-                self._move("f2")
+                self._move("f2", wait_after=0.0)
             else:
-                self._move("release")
-        elif self.phase == "release_wait" and time.monotonic() >= self.deadline:
+                self._move("release", wait_after=0.0)
+        elif self.phase == "release_wait":
+            if time.monotonic() < self.deadline:
+                return
             self.uart.setArmAngle(1, OPEN)
             self.pose[1] = OPEN
             if self.pose_sender is not None:
                 self.pose_sender(self.pose)
             self.returning = True
-            self._move("f2")
-        elif self.phase == "return_wait" and time.monotonic() >= self.deadline:
-            self._move("f1", wait_after=2.0)
+            self._set_status("running", "释放方块，返回 F2 中转")
+            self._move("f2", wait_after=0.0)
+        elif self.phase == "return_wait":
+            if time.monotonic() < self.deadline:
+                return
+            self._move("f1", wait_after=0.0)
+        elif self.phase == "return_camera_wait":
+            if time.monotonic() >= self.deadline:
+                self._move("camera", wait_after=0.0)
+        elif self.phase == "stop_wait":
+            if not self.uart.getArmActionsBusy():
+                self._set_status("idle", "任务已停止，机械臂在俯瞰摄像姿态")
+                self.phase = "idle"
 
     def _after_waypoint(self):
         name = self.next_phase
         if name == "initial":
-            self._move("camera", 0.0)
-        elif name == "camera":
-            self.phase = "search"
-            self._set_status("running", "俯瞰摄像，搜索传送带上的黄色方块")
-        elif name == "belt3":
-            self.deadline = time.monotonic() + 2.0
-            self.phase = "grip_wait"
-            self._set_status("running", "到达传送带3姿态，2秒后夹紧")
-        elif name == "f1":
-            if self.returning:
-                self._move("camera", 2.0)
-            else:
-                self.deadline = time.monotonic() + 2.0
-                self.phase = "waypoint_delay"
-        elif name == "f2":
-            if self.stopping:
-                self._move("camera", 0.0)
-            elif self.returning:
-                self.deadline = time.monotonic() + 2.0
-                self.phase = "return_wait"
-            else:
-                self.deadline = time.monotonic() + 2.0
-                self.phase = "waypoint_delay"
-        elif name == "release":
-            self._set_status("running", "释放方块")
-            self.deadline = time.monotonic() + 2.0
-            self.phase = "release_wait"
+            self._move("camera", wait_after=0.0)
         elif name == "camera":
             if self.stopping:
                 self._set_status("idle", "任务已停止，机械臂在俯瞰摄像姿态")
@@ -286,66 +277,93 @@ class TaskRunner:
             else:
                 self.phase = "search"
                 self._set_status("running", "俯瞰摄像，搜索传送带上的黄色方块")
+        elif name == "belt3":
+            self.deadline = time.monotonic() + 2.0
+            self.phase = "grip_wait"
+            self._set_status("running", "到达传送带3姿态，2秒后夹紧")
+        elif name == "f1":
+            if self.returning:
+                self._set_status("running", "到达 F1 中转，返回俯瞰摄像姿态")
+                self.deadline = time.monotonic() + 2.0
+                self.phase = "return_camera_wait"
+            else:
+                self._set_status("running", "到达 F1 中转")
+                self.deadline = time.monotonic() + 2.0
+                self.phase = "waypoint_delay"
+        elif name == "f2":
+            if self.returning:
+                self._set_status("running", "到达 F2 中转，返回 F1")
+                self.deadline = time.monotonic() + 2.0
+                self.phase = "return_wait"
+            else:
+                self._set_status("running", "到达 F2 中转")
+                self.deadline = time.monotonic() + 2.0
+                self.phase = "waypoint_delay"
+        elif name == "release":
+            self._set_status("running", "到达释放姿态，2秒后松开夹爪")
+            self.deadline = time.monotonic() + 2.0
+            self.phase = "release_wait"
+
+    def _detection_fresh(self, detection):
+        if detection is None:
+            return False
+        seq = detection.get("detection_seq", 0)
+        if seq <= 0:
+            return False
+        now = time.monotonic()
+        if seq != self.detection_seq:
+            self.detection_seq = seq
+            self.detection_seen = now
+        return now - self.detection_seen <= DETECTION_MAX_AGE
+
+    @staticmethod
+    def _yellow_targets(detection):
+        targets = []
+        for item in (detection or {}).get("detections", []):
+            if item.get("label") not in ("cube_yellow", "yellow"):
+                continue
+            center = item.get("center")
+            if not isinstance(center, (list, tuple)) or len(center) < 2:
+                continue
+            x, y = center[0], center[1]
+            if BELT_X[0] <= x <= BELT_X[1] and BELT_Y[0] <= y <= BELT_Y[1]:
+                targets.append(item)
+        return targets
 
     def _search_target(self):
         detection = self.detection_reader()
-        if (
-            detection is None
-            or detection.get("detection_seq", 0) == 0
-            or time.time() - detection.get("detection_updated", 0.0) > 1.5
-        ):
+        if not self._detection_fresh(detection):
             self._set_speed(0.0)
             self._set_status("running", "等待首帧目标检测结果")
             return
-        objects = [
-            item for item in detection.get("detections", [])
-            if item.get("label") in ("cube_yellow", "yellow")
-            and BELT_X[0] <= item.get("center", [2, 2])[0] <= BELT_X[1]
-            and BELT_Y[0] <= item.get("center", [2, 2])[1] <= BELT_Y[1]
-        ]
+        objects = self._yellow_targets(detection)
         if not objects:
             self._set_speed(-BELT_SPEED)
             self._set_status("running", "传送带负向运行，搜索黄色方块")
             return
-        target = max(objects, key=lambda item: item.get("score", 0.0))
-        self.target_id = None
+        self._set_speed(0.0)
         self.phase = "align"
         self._set_status("running", "闭环调整黄色方块到传送带3点位")
         self._align_target()
 
     def _align_target(self):
         detection = self.detection_reader()
-        if (
-            detection is None
-            or detection.get("detection_seq", 0) == 0
-            or time.time() - detection.get("detection_updated", 0.0) > 1.5
-        ):
+        if not self._detection_fresh(detection):
             self._set_speed(0.0)
+            self._set_status("running", "等待目标检测结果")
             return
-        target = self._find_target(detection)
-        if target is None:
+        targets = self._yellow_targets(detection)
+        if not targets:
             self._set_speed(0.0)
             self.phase = "search"
             self._set_status("running", "目标丢失，重新搜索黄色方块")
             return
+        target = max(targets, key=lambda item: item.get("score", 0.0))
         y = target["center"][1]
         delta = y - BELT_3_Y
         if abs(delta) <= TARGET_TOLERANCE_Y:
             self._set_speed(0.0)
-            self._move("belt3")
+            self._move("belt3", wait_after=0.0)
             return
+        # Negative belt motion moves objects upward in the camera image.
         self._set_speed(-BELT_SPEED if delta > 0 else BELT_SPEED)
-
-    def _find_target(self, detection):
-        if detection is None:
-            return None
-        candidates = [
-            item for item in detection.get("detections", [])
-            if item.get("label") in ("cube_yellow", "yellow")
-            and BELT_X[0] <= item.get("center", [2, 2])[0] <= BELT_X[1]
-            and BELT_Y[0] <= item.get("center", [2, 2])[1] <= BELT_Y[1]
-        ]
-        if not candidates:
-            return None
-        return max(candidates, key=lambda item: item.get("score", 0.0))
-
