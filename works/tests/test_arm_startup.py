@@ -96,7 +96,9 @@ class StartupTests(unittest.TestCase):
         self.uart.setEnable(True)
         first, second = self.serial.writes
         wire_time = len(first[1]) * 10 / self.uart.baudRate
-        self.assertGreaterEqual(second[0] - first[0] + 1e-9, wire_time + 0.03)
+        self.assertGreaterEqual(
+            second[0] - first[0] + 1e-9, wire_time + protocol.USB_FRAME_GAP
+        )
 
     def test_four_byte_reply_is_accepted(self):
         self.feed(frame(0x37))
@@ -128,67 +130,84 @@ class StartupTests(unittest.TestCase):
 
     def test_startup_wire_sequence_and_complete_safe_stand(self):
         stand = arm_client.initialize_arm(self.uart)
-        arm_client.apply_pose(self.uart, DEFAULT_POSE, stand)
+        startup_end = len(self.serial.writes)
+        motion = arm_client.MotionFollower(stand)
+        arm_client.drive_pose(
+            self.uart, motion, DEFAULT_POSE, lambda: arm_client.check_uart(self.uart)
+        )
         writes = self.serial.writes
+        startup = writes[:startup_end]
         self.assertEqual(
-            [data[1] for _, data in writes[:3]], [0x37, 0x1B, 0x1A]
+            [data[1] for _, data in startup[:3]], [0x37, 0x1B, 0x1A]
         )
-        self.assertEqual([data[1] for _, data in writes[3:]], [0x1A] * 10)
-        self.assertGreaterEqual(writes[1][0] - writes[0][0], 1.0)
-        self.assertGreaterEqual(writes[2][0] - writes[1][0] + 1e-9, 0.3)
-        self.assertGreaterEqual(writes[3][0] - writes[2][0], 3.0)
-        self.assertEqual(writes[1][1], frame(0x1B, b"\x01") + b"\0")
-        rows = [struct.unpack("<B7H", data[3:-2]) for _, data in writes[2:]]
-        # The group walks from the vendor stand to every joint of the new
-        # initial pose; the roll and gripper move the most.
-        self.assertEqual(rows[0][1:], (500, 125, 500, 500, 500, 490, 0))
+        self.assertEqual([data[1] for _, data in startup], [0x37, 0x1B, 0x1A])
+        self.assertGreaterEqual(startup[1][0] - startup[0][0], 1.0)
+        self.assertGreaterEqual(startup[2][0] - startup[1][0] + 1e-9, 0.3)
+        self.assertGreaterEqual(writes[startup_end][0] - startup[2][0], 3.0)
+        self.assertEqual(startup[1][1], frame(0x1B, b"\x01") + b"\0")
+        rows = [struct.unpack("<B7H", data[3:-2]) for _, data in startup[2:]]
+        self.assertEqual(rows, [(1, 500, 125, 500, 500, 500, 490, 0)])
+
+        smooth = writes[startup_end:]
+        self.assertTrue(all(data[1] == 0x1B for _, data in smooth))
+        servos = [struct.unpack("<BH", data[3:-2]) for _, data in smooth]
+        self.assertEqual(servos[0], (1, DEFAULT_POSE[1]))
+        arm_servos = servos[1:]
+        last = {}
+        for joint, angle in arm_servos:
+            previous = last.get(joint, VENDOR_STAND[joint])
+            self.assertLessEqual(abs(angle - previous), 40)
+            last[joint] = angle
         self.assertEqual(
-            rows[-1][1:],
-            tuple(DEFAULT_POSE[joint] for joint in range(1, 7)) + (0,),
+            last,
+            {joint: DEFAULT_POSE[joint] for joint in (2, 4, 5)},
         )
-        self.assertEqual([row[0] for row in rows], [1] + list(range(1, 11)))
 
-    def test_single_joint_updates_use_bounded_servo_commands(self):
-        for angle in (520, 640):
-            with self.subTest(angle=angle):
-                self.uart.transmitSysHeart()
-                target = dict(DEFAULT_POSE)
-                target[1] = angle
-                start = len(self.serial.writes)
-                changed = arm_client.apply_pose(self.uart, target, DEFAULT_POSE)
-                self.assertEqual(changed, [1])
-                writes = self.serial.writes[start:]
-                self.assertFalse(any(data[1] == 0x1A for _, data in writes))
-                servos = [
-                    struct.unpack("<BH", data[3:-2])
-                    for _, data in writes
-                    if data[1] == 0x1B
-                ]
-                self.assertTrue(all(joint == 1 for joint, _ in servos))
-                self.assertEqual(servos[-1][1], angle)
-                steps = [
-                    abs(later[1] - earlier[1])
-                    for earlier, later in zip([(1, DEFAULT_POSE[1])] + servos, servos)
-                ]
-                self.assertTrue(all(step <= arm_client.SERVO_STEP for step in steps))
+    def test_gripper_target_is_sent_immediately_without_arm_frames(self):
+        self.feed(frame(0x37))
+        self.uart.timeDrop = self.clock.now()
+        target = dict(DEFAULT_POSE)
+        target[1] = 640
+        motion = arm_client.MotionFollower(DEFAULT_POSE)
+        changed = motion.advance(self.clock.now(), self.uart)
+        self.assertEqual(changed, {})
+        motion.set_target(target)
+        changed = motion.advance(self.clock.now() + 0.05, self.uart)
+        self.assertEqual(changed, {1: 640})
+        servos = [
+            struct.unpack("<BH", data[3:-2])
+            for _, data in self.serial.writes
+            if data[1] == 0x1B
+        ]
+        self.assertEqual(servos, [(1, 640)])
 
-    def test_multi_joint_group_ends_with_zero_on_both_rows(self):
-        self.uart.transmitSysHeart()
+    def test_multi_joint_move_uses_small_servo_steps(self):
+        self.feed(frame(0x37))
+        self.uart.timeDrop = self.clock.now()
         target = dict(DEFAULT_POSE)
         target.update({3: 480, 4: 520})
-        arm_client.apply_pose(self.uart, target, DEFAULT_POSE)
-        first, second = self.serial.writes[-2:]
-        self.assertEqual(
-            first[1],
-            frame(0x1A, struct.pack("<B7H", 1, 575, 500, 500, 508, 508, 490, 0)) + b"\0",
+        motion = arm_client.MotionFollower(DEFAULT_POSE)
+        arm_client.drive_pose(
+            self.uart, motion, target, lambda: arm_client.check_uart(self.uart)
         )
-        self.assertEqual(
-            second[1],
-            frame(0x1A, struct.pack("<B7H", 2, 575, 500, 480, 520, 508, 490, 0)) + b"\0",
-        )
+        servos = [
+            struct.unpack("<BH", data[3:-2])
+            for _, data in self.serial.writes
+            if data[1] == 0x1B
+        ]
+        self.assertGreaterEqual(len(servos), 4)
+        self.assertEqual(servos[:2], [(3, 490), (4, 518)])
+        last = {}
+        for joint, angle in servos:
+            previous = last.get(joint, DEFAULT_POSE[joint])
+            self.assertLessEqual(abs(angle - previous), 40)
+            last[joint] = angle
+        self.assertEqual(last, {3: 480, 4: 520})
+        self.assertFalse(any(data[1] == 0x1A for _, data in self.serial.writes))
 
     def test_unchanged_pose_does_not_resend_an_action(self):
-        self.assertEqual(arm_client.apply_pose(self.uart, DEFAULT_POSE, DEFAULT_POSE), [])
+        motion = arm_client.MotionFollower(DEFAULT_POSE)
+        arm_client.drive_pose(self.uart, motion, DEFAULT_POSE)
         self.assertEqual(self.serial.writes, [])
 
     def test_live_single_joint_updates_use_servo_commands(self):
@@ -226,22 +245,21 @@ class StartupTests(unittest.TestCase):
             for _, data in self.serial.writes
             if data[1] == 0x1B
         ]
-        self.assertEqual(servos, [(1, 580), (1, 590), (1, 600)])
+        self.assertEqual(servos[-3:], [(1, 580), (1, 590), (1, 600)])
 
-    def test_busy_controller_waits_before_the_next_group(self):
-        first = dict(DEFAULT_POSE)
-        first.update({3: 480, 4: 520})
-        second = dict(first)
-        second.update({3: 460, 4: 540})
-        poses = iter([first, second])
+    def test_multi_joint_target_interpolates_in_live_loop(self):
+        target = dict(DEFAULT_POSE)
+        target.update({3: 480, 4: 520})
+        calls = 0
         self.uart.connect = True
         self.uart.timeDrop = self.clock.now()
 
         def next_pose(url):
-            try:
-                return next(poses)
-            except StopIteration:
-                raise KeyboardInterrupt from None
+            nonlocal calls
+            calls += 1
+            if calls > 10:
+                raise KeyboardInterrupt
+            return target
 
         args = SimpleNamespace(
             serial="fake", trace_serial=False, rate=30, resync=0
@@ -257,21 +275,21 @@ class StartupTests(unittest.TestCase):
         ):
             arm_client.run_arm(args, "http://unused", DEFAULT_POSE)
 
-        rows = [
-            struct.unpack("<B7H", data[3:-2])
+        actions = [data for _, data in self.serial.writes if data[1] == 0x1A]
+        self.assertEqual(actions, [])
+        servos = [
+            struct.unpack("<BH", data[3:-2])
             for _, data in self.serial.writes
-            if data[1] == 0x1A
+            if data[1] == 0x1B
         ]
-        self.assertEqual(len(rows), 4)
-        self.assertEqual(
-            [row[1:] for row in rows],
-            [
-                (575, 500, 500, 508, 508, 490, 0),
-                (575, 500, 480, 520, 508, 490, 0),
-                (575, 500, 480, 520, 508, 490, 0),
-                (575, 500, 460, 540, 508, 490, 0),
-            ],
-        )
+        joint3 = [angle for joint, angle in servos if joint == 3]
+        joint4 = [angle for joint, angle in servos if joint == 4]
+        self.assertEqual(joint3[0], 490)
+        self.assertEqual(joint3[-1], 480)
+        self.assertIn(518, joint4)
+        self.assertEqual(joint4[-1], 520)
+        self.assertTrue(all(0 < abs(b - a) <= 40 for a, b in zip(joint3, joint3[1:])))
+        self.assertTrue(all(0 < abs(b - a) <= 40 for a, b in zip(joint4, joint4[1:])))
 
     def test_stable_pose_resyncs_each_joint_once(self):
         target = dict(DEFAULT_POSE)
@@ -306,13 +324,21 @@ class StartupTests(unittest.TestCase):
             for _, data in self.serial.writes
             if data[1] == 0x1B
         ]
-        self.assertEqual(servos[:4], [(1, 561), (1, 547), (1, 534), (1, 520)])
+        self.assertNotIn((1, 561), servos)
         self.assertEqual(
-            servos[4:],
-            [(1, 520), (2, 500), (3, 500), (4, 508), (5, 508), (6, 490)],
+            servos[-7:],
+            [
+                (1, 520),
+                (1, 520),
+                (2, 500),
+                (3, 500),
+                (4, 508),
+                (5, 508),
+                (6, 490),
+            ],
         )
 
-    def test_multi_joint_group_does_not_need_a_resync(self):
+    def test_multi_joint_move_settles_then_resyncs(self):
         target = dict(DEFAULT_POSE)
         target.update({3: 480, 4: 520})
         calls = 0
@@ -340,8 +366,17 @@ class StartupTests(unittest.TestCase):
         ):
             arm_client.run_arm(args, "http://unused", DEFAULT_POSE)
 
-        servos = [data for _, data in self.serial.writes if data[1] == 0x1B]
-        self.assertEqual(servos, [])
+        servos = [
+            struct.unpack("<BH", data[3:-2])
+            for _, data in self.serial.writes
+            if data[1] == 0x1B
+        ]
+        self.assertIn((3, 490), servos)
+        self.assertIn((4, 518), servos)
+        self.assertEqual(
+            servos[-6:],
+            [(1, 575), (2, 500), (3, 480), (4, 520), (5, 508), (6, 490)],
+        )
 
     def test_fetch_pose_uses_wifi_tolerant_timeout(self):
         with patch.object(arm_client, "urlopen") as mocked:
@@ -426,25 +461,18 @@ class StartupTests(unittest.TestCase):
 
         actions = [data for _, data in self.serial.writes if data[1] == 0x1A]
         rows = [struct.unpack("<B7H", data[3:-2]) for data in actions]
-        self.assertEqual(len(actions), 15)
+        # Only the vendor stand startup and the two reset rows use action
+        # groups now; live movement is streamed as single-servo frames.
+        self.assertEqual(len(actions), 3)
         self.assertEqual(rows[0][1:], (500, 125, 500, 500, 500, 490, 0))
-        self.assertEqual(
-            rows[10][1:],
-            tuple(DEFAULT_POSE[joint] for joint in range(1, 7)) + (0,),
-        )
-        self.assertEqual(
-            [row[1:] for row in rows[11:13]],
-            [
-                (520, 500, 500, 508, 508, 490, 0),
-                (520, 500, 480, 520, 508, 490, 0),
-            ],
-        )
         servos = [
             struct.unpack("<BH", data[3:-2])
             for _, data in self.serial.writes
             if data[1] == 0x1B and len(data[3:-2]) == 3
         ]
-        self.assertEqual(servos, [(1, 561), (1, 547), (1, 534), (1, 520)])
+        self.assertIn((1, 520), servos)
+        self.assertIn((3, 490), servos)
+        self.assertIn((4, 518), servos)
         self.assertEqual(
             actions[-2],
             frame(0x1A, struct.pack("<B7H", 1, 665, 125, 500, 500, 400, 490, 1000))
@@ -498,8 +526,13 @@ class StartupTests(unittest.TestCase):
     def test_stale_connection_blocks_pose(self):
         self.feed(frame(0x37))
         self.clock.sleep(5.1)
+        target = dict(DEFAULT_POSE)
+        target[2] = 600
+        motion = arm_client.MotionFollower(DEFAULT_POSE)
         with self.assertRaises(ConnectionError):
-            arm_client.apply_pose(self.uart, DEFAULT_POSE)
+            arm_client.drive_pose(
+                self.uart, motion, target, lambda: arm_client.check_uart(self.uart)
+            )
         self.assertEqual(self.serial.writes, [])
 
     def test_startup_failure_closes_without_reset_commands(self):
@@ -600,45 +633,71 @@ class StartupTests(unittest.TestCase):
             wait.assert_called_once_with("http://10.0.0.2:9000")
 
 
-class BuildRowsTests(unittest.TestCase):
-    def test_short_move_uses_two_rows(self):
-        previous = dict(DEFAULT_POSE)
-        target = dict(DEFAULT_POSE)
-        target[1] = previous[1] + 10
-        group = arm_client.build_rows(previous, target)
-        self.assertEqual(len(group), 2)
-        self.assertEqual(
-            group[0][:6], tuple(previous[joint] for joint in range(1, 7))
-        )
-        self.assertEqual(
-            group[-1][:6], tuple(target[joint] for joint in range(1, 7))
-        )
+class MotionFollowerTests(unittest.TestCase):
+    class Recorder:
+        def __init__(self):
+            self.frames = []
 
-    def test_large_move_adds_rows_to_keep_steps_small(self):
-        previous = dict(DEFAULT_POSE)
-        target = dict(DEFAULT_POSE)
-        target[4] = 860
-        group = arm_client.build_rows(previous, target)
-        steps = [abs(later[3] - earlier[3]) for earlier, later in zip(group, group[1:])]
-        self.assertEqual(len(group), 10)
-        self.assertTrue(all(step <= arm_client.MAX_STEP for step in steps))
-        self.assertEqual(
-            group[-1][:6], tuple(target[joint] for joint in range(1, 7))
-        )
+        def setArmAngle(self, joint, angle):
+            self.frames.append((joint, angle))
 
-    def test_row_cap_can_exceed_the_target_step(self):
-        previous = dict(DEFAULT_POSE)
+    def test_arm_joints_move_at_fixed_speed_and_stop_exactly(self):
+        uart = self.Recorder()
+        motion = arm_client.MotionFollower(DEFAULT_POSE)
         target = dict(DEFAULT_POSE)
-        target[6] = 860
-        group = arm_client.build_rows(previous, target)
-        steps = [abs(later[5] - earlier[5]) for earlier, later in zip(group, group[1:])]
-        self.assertEqual(len(group), arm_client.MAX_ROWS)
-        # The controller takes ten rows, so a longer move has to take bigger
-        # steps. MAX_STEP is a target, not a guarantee.
-        self.assertGreater(max(steps), arm_client.MAX_STEP)
-        self.assertEqual(
-            group[-1][:6], tuple(target[joint] for joint in range(1, 7))
-        )
+        target[2] = 300
+        motion.set_target(target)
+        now = 100.0
+        for _ in range(100):
+            motion.advance(now, uart)
+            if not motion.is_busy():
+                break
+            now += arm_client.MOVE_INTERVAL
+        self.assertEqual(motion.current_pose()[2], 300)
+        self.assertFalse(motion.is_busy())
+        values = [angle for joint, angle in uart.frames if joint == 2]
+        steps = [
+            abs(later - earlier) for earlier, later in zip(values, values[1:])
+        ]
+        self.assertEqual(values[0], 490)
+        self.assertEqual(values[-1], 300)
+        self.assertTrue(all(0 < step <= 10.001 for step in steps))
+        self.assertAlmostEqual(now - 100.0, 0.95, delta=0.051)
+
+    def test_retarget_mid_move_continues_from_current_pose(self):
+        uart = self.Recorder()
+        motion = arm_client.MotionFollower(DEFAULT_POSE)
+        first = dict(DEFAULT_POSE)
+        first[5] = 600
+        motion.set_target(first)
+        motion.advance(100.0, uart)
+        self.assertEqual(motion.current_pose()[5], 518)
+        second = dict(DEFAULT_POSE)
+        second[5] = 300
+        motion.set_target(second)
+        motion.advance(100.05, uart)
+        self.assertAlmostEqual(motion.current_pose()[5], 508, places=6)
+        self.assertGreater(motion.current_pose()[5], 0)
+        steps = [angle for joint, angle in uart.frames if joint == 5]
+        self.assertEqual(steps[:2], [518, 508])
+
+    def test_gripper_is_discrete_while_arm_waits(self):
+        uart = self.Recorder()
+        motion = arm_client.MotionFollower(DEFAULT_POSE)
+        target = dict(DEFAULT_POSE)
+        target[1] = 647
+        motion.set_target(target)
+        changed = motion.advance(100.0, uart)
+        self.assertEqual(changed, {1: 647})
+        self.assertFalse(motion.is_busy())
+        self.assertEqual(uart.frames, [(1, 647)])
+
+    def test_initial_none_snaps_to_first_target_without_frames(self):
+        uart = self.Recorder()
+        motion = arm_client.MotionFollower()
+        motion.set_target(DEFAULT_POSE)
+        self.assertEqual(motion.advance(100.0, uart), {})
+        self.assertFalse(motion.is_busy())
 
 
 class ConcurrentWriteTests(unittest.TestCase):

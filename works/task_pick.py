@@ -6,6 +6,8 @@ import threading
 import time
 from urllib.request import Request, urlopen
 
+from arm_motion import MotionFollower
+
 
 OPEN = 550
 CLOSED = 647
@@ -24,10 +26,10 @@ PULSE_GAIN = 0.50
 NOMINAL_RATE_Y = 0.12
 RATE_MIN = 0.03
 RATE_MAX = 0.25
-DETECTION_MAX_AGE = 1.5
+DETECTION_MAX_AGE = 2.5
 VOICE_WINDOW = 1.8
 VOICE_TIMEOUT = 25.0
-STEP_DELAY = 0.5
+STEP_DELAY = 0.2
 
 COLOR_LABELS = {
     "黄色": "cube_yellow",
@@ -46,7 +48,6 @@ COLOR_ALIASES = {
     "紫色": ("cube_purple", "purple"),
 }
 
-POSE_INITIAL_2 = {1: 575, 2: 500, 3: 500, 4: 508, 5: 508, 6: 490}
 POSE_OVERHEAD_CAMERA_3 = {1: OPEN, 2: 500, 3: 291, 4: 584, 5: 430, 6: 508}
 POSE_BELT_3 = {1: OPEN, 2: 500, 3: 127, 4: 677, 5: 433, 6: 508}
 POSE_F1 = {1: CLOSED, 2: 500, 3: 199, 4: 802, 5: 623, 6: 562}
@@ -54,7 +55,6 @@ POSE_F2 = {1: CLOSED, 2: 500, 3: 168, 4: 808, 5: 687, 6: 735}
 POSE_RELEASE = {1: CLOSED, 2: 500, 3: 127, 4: 844, 5: 602, 6: 834}
 
 WAYPOINTS = {
-    "initial": POSE_INITIAL_2,
     "camera": POSE_OVERHEAD_CAMERA_3,
     "belt3": POSE_BELT_3,
     "f1": POSE_F1,
@@ -170,13 +170,15 @@ class TaskRunner:
         detection_reader,
         initial_pose=None,
         voice=None,
+        motion=None,
     ):
         self.uart = uart
         self.state = state
         self.pose_sender = pose_sender
         self.detection_reader = detection_reader
         self.voice = voice
-        self.phase = "initial"
+        self.motion = motion if motion is not None else MotionFollower(initial_pose)
+        self.phase = "idle"
         self.deadline = 0.0
         self.pose = dict(initial_pose) if initial_pose is not None else None
         self.stopping = False
@@ -196,6 +198,7 @@ class TaskRunner:
         self.align_pulse_duration = 0.0
         self.align_pulse_direction = 0
         self.align_pulse_start_y = 0.0
+        self.motion_sent = False
 
     def _set_speed(self, speed):
         if speed != self.current_speed:
@@ -229,8 +232,8 @@ class TaskRunner:
         self.align_pulse_start_y = 0.0
         self._clear_gesture()
         self._set_speed(0.0)
-        self._set_status("running", "进入初始姿态2")
-        self._move("initial", wait_after=STEP_DELAY)
+        self._set_status("running", "进入俯瞰摄像姿态")
+        self._move("camera", wait_after=0.0)
 
     def stop(self):
         self.stopping = True
@@ -245,8 +248,9 @@ class TaskRunner:
         if self.returning and self.pose is not None and self.pose.get(1) == OPEN:
             # Keep the gripper open while retracing F2 -> F1 -> camera.
             target[1] = OPEN
-        self.uart.setArmActions(self._rows(self.pose or target, target))
+        self.motion.set_target(target)
         self.pose = target
+        self.motion_sent = True
         if self.pose_sender is not None:
             self.pose_sender(target)
         self.phase = "move_wait"
@@ -260,31 +264,18 @@ class TaskRunner:
         self.phase = "play_wait"
         self.next_phase = next_phase
 
-    @staticmethod
-    def _rows(start, end):
-        largest = max(abs(end[j] - start[j]) for j in range(1, 7))
-        steps = max(1, (largest + 39) // 40)
-        count = min(10, steps + 1)
-        return tuple(
-            tuple(
-                start[j] + round((end[j] - start[j]) * i / (count - 1))
-                for j in range(1, 7)
-            )
-            + (0,)
-            for i in range(count)
-        )
-
     def tick(self):
+        self.motion_sent = False
         if self.stop_requested:
-            if self.uart.getArmActionsBusy():
-                return
             self.stop_requested = False
             if self.voice is not None:
                 self.voice.cancel()
             self._move("camera", wait_after=0.0)
             return
         if self.phase == "move_wait":
-            if self.uart.getArmActionsBusy():
+            if self.motion.advance(time.monotonic(), self.uart):
+                self.motion_sent = True
+            if self.motion.is_busy():
                 return
             if self.after_move_delay > 0:
                 self.phase = "delay"
@@ -317,11 +308,13 @@ class TaskRunner:
         if self.phase == "grip_wait":
             if time.monotonic() < self.deadline:
                 return
-            self.uart.setArmAngle(1, CLOSED)
+            self.motion.set_gripper(CLOSED, self.uart)
             self.pose[1] = CLOSED
             if self.pose_sender is not None:
                 self.pose_sender(self.pose)
-            self._set_status("running", "夹爪已夹紧，0.5秒后进入 F1 中转")
+            self._set_status(
+                "running", f"夹爪已夹紧，{STEP_DELAY:g}秒后进入 F1 中转"
+            )
             self.deadline = time.monotonic() + STEP_DELAY
             self.phase = "post_grip_delay"
             return
@@ -340,7 +333,7 @@ class TaskRunner:
         if self.phase == "release_wait":
             if time.monotonic() < self.deadline:
                 return
-            self.uart.setArmAngle(1, OPEN)
+            self.motion.set_gripper(OPEN, self.uart)
             self.pose[1] = OPEN
             if self.pose_sender is not None:
                 self.pose_sender(self.pose)
@@ -350,9 +343,7 @@ class TaskRunner:
 
     def _after_waypoint(self):
         name = self.next_phase
-        if name == "initial":
-            self._move("camera", wait_after=0.0)
-        elif name == "camera":
+        if name == "camera":
             if self.stopping:
                 self._set_status("idle", "任务已停止，机械臂在俯瞰摄像姿态")
                 self.phase = "idle"
@@ -368,25 +359,33 @@ class TaskRunner:
         elif name == "belt3":
             self.deadline = time.monotonic() + STEP_DELAY
             self.phase = "grip_wait"
-            self._set_status("running", "到达传送带3姿态，0.5秒后夹紧夹爪")
+            self._set_status(
+                "running", f"到达传送带3姿态，{STEP_DELAY:g}秒后夹紧夹爪"
+            )
         elif name == "f1":
             if self.returning:
                 self._move("camera", wait_after=0.0)
             else:
                 self.deadline = time.monotonic() + STEP_DELAY
                 self.phase = "waypoint_delay"
-                self._set_status("running", "到达 F1 中转，0.5秒后进入 F2 中转")
+                self._set_status(
+                    "running", f"到达 F1 中转，{STEP_DELAY:g}秒后进入 F2 中转"
+                )
         elif name == "f2":
             if self.returning:
                 self._move("f1", wait_after=0.0)
             else:
                 self.deadline = time.monotonic() + STEP_DELAY
                 self.phase = "waypoint_delay"
-                self._set_status("running", "到达 F2 中转，0.5秒后进入释放姿态")
+                self._set_status(
+                    "running", f"到达 F2 中转，{STEP_DELAY:g}秒后进入释放姿态"
+                )
         elif name == "release":
             self.deadline = time.monotonic() + STEP_DELAY
             self.phase = "release_wait"
-            self._set_status("running", "到达释放姿态，0.5秒后松开夹爪")
+            self._set_status(
+                "running", f"到达释放姿态，{STEP_DELAY:g}秒后松开夹爪"
+            )
 
     def _after_audio(self):
         name = self.next_phase

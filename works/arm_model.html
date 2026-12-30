@@ -153,6 +153,14 @@
     background: rgba(110, 168, 254, 0.09);
     outline: none;
   }
+  .preset.locked {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+  .preset.locked:hover {
+    border-color: var(--line);
+    background: rgba(255, 255, 255, 0.02);
+  }
   .preset-head {
     display: flex;
     align-items: center;
@@ -349,8 +357,19 @@
   // open across the arm plane (horizontal for conveyor poses), while around
   // 125~145 they align with the arm pitch plane, as seen in the photos.
   var ROLL_OFFSET = Math.PI / 2;
+  // `state` is the commanded pose; `displayState` is the pose on screen.
+  // The model eases displayState toward state at the same 200 units/s speed
+  // used by the physical arm, while inputs stay locked during the animation.
+  var MODEL_SPEED = 200;
   var state = {};
   JOINTS.forEach(function (joint) { state[joint.id] = joint.initial; });
+  var displayState = copyPose(state);
+  var animating = false;
+  var animFrom = null;
+  var animTo = null;
+  var animElapsed = 0;
+  var animDuration = 0;
+  var animLastTime = null;
 
   var scene = new THREE.Scene();
   scene.background = new THREE.Color(0x0b1017);
@@ -914,6 +933,72 @@
     return copy;
   }
 
+  function poseDistance(a, b) {
+    var largest = 0;
+    JOINTS.forEach(function (joint) {
+      var delta = Math.abs(a[joint.id] - b[joint.id]);
+      if (delta > largest) largest = delta;
+    });
+    return largest;
+  }
+
+  function isLocked() {
+    return animating || taskActive;
+  }
+
+  // Starts or redirects the display animation from the current shown pose.
+  function retargetAnimation() {
+    var distance = poseDistance(displayState, state);
+    if (distance === 0) {
+      animating = false;
+      animFrom = null;
+      animTo = null;
+      animLastTime = null;
+      displayState = copyPose(state);
+      applyState(displayState);
+      updateControlAvailability();
+      return;
+    }
+    animFrom = copyPose(displayState);
+    animTo = copyPose(state);
+    animDuration = distance / MODEL_SPEED;
+    animElapsed = 0;
+    if (!animating) {
+      animating = true;
+      animLastTime = null;
+      updateControlAvailability();
+    }
+  }
+
+  function stepModelAnimation(now) {
+    if (!animating) return;
+    if (animLastTime === null) {
+      animLastTime = now;
+      return;
+    }
+    var dt = Math.min(Math.max((now - animLastTime) / 1000, 0), 0.1);
+    animLastTime = now;
+    if (dt <= 0) return;
+    animElapsed = Math.min(animDuration, animElapsed + dt);
+    var progress = animDuration > 0 ? animElapsed / animDuration : 1;
+    JOINTS.forEach(function (joint) {
+      var id = joint.id;
+      displayState[id] = animFrom[id] + (animTo[id] - animFrom[id]) * progress;
+    });
+    var finished = animElapsed >= animDuration;
+    if (finished) {
+      displayState = copyPose(animTo);
+    }
+    applyState(displayState);
+    if (finished) {
+      animating = false;
+      animFrom = null;
+      animTo = null;
+      animLastTime = null;
+      updateControlAvailability();
+    }
+  }
+
   // Semi-transparent copy of the arm, used to preview an action group on hover.
   var ghostMaterials = new Map();
   function ghostMaterial(material) {
@@ -1056,19 +1141,20 @@
     return null;
   }
 
-  function applyState() {
+  function applyState(pose) {
+    var shown = pose || displayState;
     // Positive Y rotation is counterclockwise seen from above.
-    baseYaw.rotation.y = (state[6] - 500) * UNIT * D;
+    baseYaw.rotation.y = (shown[6] - 500) * UNIT * D;
     // Positive Z rotation tilts +Y toward -X, which is inward for this model.
     // Joints 4 and 5 use 508 as the straight reference.
-    shoulder.rotation.z = (508 - state[5]) * UNIT * D;
-    elbow.rotation.z = (state[4] - 508) * UNIT * D;
-    wristPitch.rotation.z = (500 - state[3]) * UNIT * D;
+    shoulder.rotation.z = (508 - shown[5]) * UNIT * D;
+    elbow.rotation.z = (shown[4] - 508) * UNIT * D;
+    wristPitch.rotation.z = (500 - shown[3]) * UNIT * D;
     // Joint 2 increases counterclockwise per the test. The real wrist has a
     // fixed 90 degree mechanical offset, so 500 opens the jaws across the arm
     // plane for conveyor poses and 125~145 aligns them with the arm plane.
-    wristRoll.rotation.y = (state[2] - 500) * UNIT * D + ROLL_OFFSET;
-    var jaw = jawHalfAngle(state[1]);
+    wristRoll.rotation.y = (shown[2] - 500) * UNIT * D + ROLL_OFFSET;
+    var jaw = jawHalfAngle(shown[1]);
     jawLeft.rotation.z = jaw;
     jawRight.rotation.z = -jaw;
   }
@@ -1238,7 +1324,7 @@
     }
     for (var j = 3; j <= 6; j++) state[j] = candidate[j];
     syncUI();
-    applyState();
+    retargetAnimation();
     markTouched();
   }
 
@@ -1267,6 +1353,10 @@
     input.value = joint.initial;
     input.title = joint.hint;
     input.addEventListener("input", function () {
+      if (isLocked()) {
+        input.value = state[joint.id];
+        return;
+      }
       var valueNumber = Number(input.value);
       var candidate = copyPose(state);
       candidate[joint.id] = valueNumber;
@@ -1282,8 +1372,9 @@
       ikTargetPoint = null;
       state[joint.id] = valueNumber;
       value.textContent = input.value;
-      applyState();
+      retargetAnimation();
       markTouched();
+      syncUI();
     });
 
     row.appendChild(name);
@@ -1363,9 +1454,37 @@
   var TASK_URL = "./api/task";
   var taskPollTimer = null;
   var taskRequestBusy = false;
-  var taskButtons = [document.getElementById("taskStart"), document.getElementById("taskStop")];
+  var taskPollInFlight = false;
+  var taskActive = false;
+  var taskStartButton = document.getElementById("taskStart");
+  var taskStopButton = document.getElementById("taskStop");
+
+  // Central lock: no arm parameter may change while the 3D animation runs or
+  // while a sorting task owns the arm.
+  function updateControlAvailability() {
+    var locked = isLocked();
+    JOINTS.forEach(function (joint) {
+      rangeInputs[joint.id].disabled = locked;
+    });
+    transInput.disabled = taskActive;
+    document.getElementById("transStop").disabled = taskActive;
+    taskStartButton.disabled = taskActive || taskRequestBusy || animating;
+    taskStopButton.disabled = !taskActive || taskRequestBusy;
+    document.getElementById("presetAdd").disabled = locked;
+    presetListEl.querySelectorAll(".preset").forEach(function (row) {
+      row.classList.toggle("locked", locked);
+      row.setAttribute("aria-disabled", locked ? "true" : "false");
+      row.tabIndex = locked ? -1 : 0;
+    });
+    presetListEl.querySelectorAll("button").forEach(function (button) {
+      var permanent = button.dataset.permanent === "true";
+      button.disabled = locked || permanent;
+    });
+  }
+
   function sendTaskCommand(command) {
-    taskButtons.forEach(function (button) { button.disabled = true; });
+    taskRequestBusy = true;
+    updateControlAvailability();
     fetch(TASK_URL, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1376,7 +1495,8 @@
     }).then(updateTaskStatus).catch(function (error) {
       document.getElementById("taskMessage").textContent = "任务请求失败: " + error.message;
     }).finally(function () {
-      taskButtons.forEach(function (button) { button.disabled = false; });
+      taskRequestBusy = false;
+      updateControlAvailability();
     });
   }
   function updateTaskStatus(data) {
@@ -1386,35 +1506,26 @@
     };
     document.getElementById("taskBadge").textContent = labels[data.state] || data.state;
     document.getElementById("taskMessage").textContent = data.message || "";
-    document.getElementById("taskStart").disabled = ["starting", "running", "stopping"].indexOf(data.state) >= 0;
-    document.getElementById("taskStop").disabled = ["idle", "complete", "error"].indexOf(data.state) >= 0;
-    var taskActive = ["starting", "running", "stopping"].indexOf(data.state) >= 0;
-    transInput.disabled = taskActive;
-    document.getElementById("transStop").disabled = taskActive;
-    JOINTS.forEach(function (joint) {
-      rangeInputs[joint.id].disabled = taskActive;
-    });
-    document.getElementById("presetAdd").disabled = taskActive;
-    presetListEl.querySelectorAll("button").forEach(function (button) {
-      button.disabled = taskActive || button.dataset.act !== "copy";
-    });
+    taskActive = ["starting", "running", "stopping"].indexOf(data.state) >= 0;
+    updateControlAvailability();
   }
-  document.getElementById("taskStart").addEventListener("click", function () {
+  taskStartButton.addEventListener("click", function () {
+    if (isLocked()) return;
     sendTaskCommand("start");
   });
-  document.getElementById("taskStop").addEventListener("click", function () {
+  taskStopButton.addEventListener("click", function () {
     sendTaskCommand("stop");
   });
   function pollTask() {
-    if (taskRequestBusy) return;
-    taskRequestBusy = true;
+    if (taskPollInFlight) return;
+    taskPollInFlight = true;
     fetch(TASK_URL, { cache: "no-store" }).then(function (response) {
       if (!response.ok) throw new Error("HTTP " + response.status);
       return response.json();
     }).then(updateTaskStatus).catch(function () {
       document.getElementById("taskBadge").textContent = "离线";
     }).finally(function () {
-      taskRequestBusy = false;
+      taskPollInFlight = false;
       taskPollTimer = window.setTimeout(pollTask, 500);
     });
   }
@@ -1503,7 +1614,7 @@
     ikTargetPoint = null;
     JOINTS.forEach(function (joint) { state[joint.id] = candidate[joint.id]; });
     syncUI();
-    applyState();
+    retargetAnimation();
     return "changed";
   }
 
@@ -1567,6 +1678,7 @@
   }
 
   function setPose(raw, label) {
+    if (isLocked()) return;
     var candidate = copyPose(state);
     JOINTS.forEach(function (joint) {
       if (raw[joint.id] !== undefined) {
@@ -1585,7 +1697,7 @@
     ikTargetPoint = null;
     JOINTS.forEach(function (joint) { state[joint.id] = candidate[joint.id]; });
     syncUI();
-    applyState();
+    retargetAnimation();
     markTouched();
   }
 
@@ -1701,7 +1813,10 @@
         button.dataset.act = spec[0];
         button.textContent = spec[1];
         button.title = spec[2];
-        if (preset.builtin && spec[0] !== "copy") button.disabled = true;
+        if (preset.builtin && spec[0] !== "copy") {
+          button.disabled = true;
+          button.dataset.permanent = "true";
+        }
         tools.appendChild(button);
       });
       row.appendChild(tools);
@@ -1725,9 +1840,11 @@
       });
       presetListEl.appendChild(row);
     });
+    updateControlAvailability();
   }
 
   function applyPreset(id) {
+    if (isLocked()) return;
     var preset = findPreset(id);
     if (!preset) return;
     previewPresetId = null;
@@ -1761,7 +1878,7 @@
   }
 
   function handlePresetTool(button) {
-    if (button.disabled) return;
+    if (button.disabled || isLocked()) return;
     var row = button.closest(".preset");
     var preset = row && findPreset(row.dataset.id);
     if (!preset) return;
@@ -1797,6 +1914,7 @@
   });
 
   document.getElementById("presetAdd").addEventListener("click", function () {
+    if (isLocked()) return;
     var name = window.prompt("新动作组名称", "动作组 " + (presets.length + 1));
     if (name === null) return;
     name = name.trim();
@@ -1904,6 +2022,7 @@
   }
 
   function moveTarget(event) {
+    if (isLocked()) return;
     if (event.ctrlKey || event.metaKey || event.altKey) return;
     var key = event.key;
     var forward = 0;
@@ -1995,6 +2114,7 @@
   }
 
   function setGripper(value) {
+    if (isLocked()) return false;
     var joint = JOINTS[0].id;
     var next = Math.round(clampValue(value, JOINTS[0].min, JOINTS[0].max));
     if (next === state[joint]) return false;
@@ -2011,12 +2131,18 @@
     }
     state[joint] = next;
     syncUI();
-    applyState();
+    retargetAnimation();
     markTouched();
     return true;
   }
 
   function stepGamepad(now) {
+    if (isLocked()) {
+      padGripEngaged = false;
+      padIdleSince = 0;
+      lastPadTime = 0;
+      return;
+    }
     var pad = activeGamepad();
     if (!pad) {
       padGripEngaged = false;
@@ -2132,7 +2258,9 @@
 
   function animate(now) {
     requestAnimationFrame(animate);
-    stepGamepad(typeof now === "number" ? now : performance.now());
+    var time = typeof now === "number" ? now : performance.now();
+    stepModelAnimation(time);
+    stepGamepad(time);
     stepIK();
     controls.update();
     renderer.render(scene, camera);

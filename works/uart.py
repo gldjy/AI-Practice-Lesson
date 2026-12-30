@@ -12,7 +12,7 @@ import serial
 USB_FRAME_HEAD = bytes.fromhex("42")  # 通信序列帧头
 USB_FRAME_LENMAX = 30  # 通信序列字节最长长度
 USB_FRAME_LENMIN = 4  # 通信序列字节最短长度
-USB_FRAME_GAP = 0.03  # Reserves controller parsing time after every frame.
+USB_FRAME_GAP = 0.02  # Reserves controller parsing time after every frame.
 
 # 通信地址
 USB_ADDR_ERRORCODE = bytes.fromhex("01")  # 错误代码

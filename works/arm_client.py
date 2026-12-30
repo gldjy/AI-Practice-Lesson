@@ -24,6 +24,7 @@ import time
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
+from arm_motion import MOVE_INTERVAL, MotionFollower
 from arm_params import VENDOR_STAND, format_pose, normalize_pose
 from voice import VoiceService
 
@@ -313,80 +314,21 @@ def check_uart(uart, require_connection=True):
         raise RuntimeError(f"下位机报告板间通信故障: 0x{uart.sensors.errorCode:04X}")
 
 
-MAX_ROWS = 10  # setArmActions accepts ten rows.
-MAX_STEP = 40  # Target step per row; the row cap can force a larger one.
-SERVO_STEP = 15  # Keeps every single-servo command close to a checked pose.
-SERVO_INTERVAL = 0.06  # Leaves the servos time to start moving between commands.
-BUSY_DELAY = 0.05  # Re-check delay while an action group is still running.
+RESYNC_INTERVAL = 0.06  # Leaves the servos time to start moving between commands.
+BUSY_DELAY = 0.05  # Task loop period while a sorting task is running.
 
 
-def changed_joints(pose, previous):
-    """Returns the joints whose target differs from the previous target."""
-    return [
-        joint
-        for joint in sorted(pose)
-        if previous is None or pose[joint] != previous.get(joint)
-    ]
-
-
-def build_rows(previous, pose):
-    """Builds a multi-row action group that walks from previous to pose."""
-    if previous is None:
-        previous = pose
-    deltas = {joint: pose[joint] - previous[joint] for joint in range(1, 7)}
-    largest = max(abs(delta) for delta in deltas.values())
-    steps = max(1, (largest + MAX_STEP - 1) // MAX_STEP)
-    # Two rows are the minimum; the controller takes at most ten.
-    count = min(MAX_ROWS, steps + 1)
-    group = []
-    for index in range(count):
-        group.append(
-            tuple(
-                previous[joint] + round(deltas[joint] * index / (count - 1))
-                for joint in range(1, 7)
-            )
-            + (0,)
-        )
-    return tuple(group)
-
-
-def move_joint(uart, joint, start, end):
-    """Walks one joint to its target with bounded single-servo commands."""
-    delta = end - start
-    steps = max(1, (abs(delta) + SERVO_STEP - 1) // SERVO_STEP)
-    for index in range(1, steps + 1):
-        uart.setArmAngle(joint, start + round(delta * index / steps))
-        if index < steps:
-            time.sleep(SERVO_INTERVAL)
-    return steps
-
-
-def apply_pose(uart, pose, previous=None):
-    """Sends a changed pose while touching as few servos as possible."""
-    changed = changed_joints(pose, previous)
-    if not changed:
-        return changed
-    check_uart(uart)
-    if len(changed) == 1:
-        # Other servos keep their last target, so drift there cannot turn
-        # into a jump when a single slider moves.
-        joint = changed[0]
-        steps = move_joint(uart, joint, previous[joint], pose[joint])
-        print(
-            f"[Apply] {format_pose(pose)}  changed={changed} servo={joint} steps={steps}",
-            flush=True,
-        )
-        return changed
-    # The controller slows down when it receives a stream of separate one-row
-    # actions. A multi-row group keeps the motion continuous, and the extra
-    # rows also carry the path between two targets.
-    group = build_rows(previous, pose)
-    uart.setArmActions(group)
-    print(
-        f"[Apply] {format_pose(pose)}  changed={changed} rows={len(group)} wait=0",
-        flush=True,
-    )
-    return changed
+def drive_pose(uart, motion, pose, check=None):
+    """Runs the motion follower to a pose, blocking until it arrives."""
+    motion.set_target(pose)
+    while True:
+        if check is not None:
+            check()
+        changed = motion.advance(time.monotonic(), uart)
+        if not motion.is_busy():
+            return
+        if not changed:
+            time.sleep(MOVE_INTERVAL)
 
 
 def resync_pose(uart, pose):
@@ -396,7 +338,7 @@ def resync_pose(uart, pose):
     for index, joint in enumerate(joints):
         uart.setArmAngle(joint, pose[joint])
         if index < len(joints) - 1:
-            time.sleep(SERVO_INTERVAL)
+            time.sleep(RESYNC_INTERVAL)
     print(f"[Resync] {format_pose(pose)}", flush=True)
 
 
@@ -499,8 +441,9 @@ def run_arm(args, base, target_pose):
         uart.setTransSpeed(0.0)
 
         print(f"[Info] 调整到 server 姿态: {format_pose(target_pose)}", flush=True)
-        apply_pose(uart, target_pose, stand_pose)
-        last = target_pose
+        motion = MotionFollower(stand_pose)
+        drive_pose(uart, motion, target_pose, lambda: check_uart(uart))
+        last = motion.current_pose()
         reset_on_exit = True
         control_started = True
         lost = False
@@ -515,6 +458,7 @@ def run_arm(args, base, target_pose):
         task_command = None
         poller = ServicePoller(base)
         poller.start()
+        next_pose_poll = 0.0
 
         while True:
             check_uart(uart)
@@ -541,6 +485,7 @@ def run_arm(args, base, target_pose):
                                     poller.task_snapshot,
                                     initial_pose=last,
                                     voice=voice,
+                                    motion=motion,
                                 )
                                 task_runner.start()
                             except Exception as exc:
@@ -568,6 +513,7 @@ def run_arm(args, base, target_pose):
                         task_runner.close()
                         task_runner = None
                         task_command = None
+                        next_pose_poll = 0.0
             except Exception as exc:
                 print(f"[Warning] 分拣任务控制异常: {exc}", flush=True)
                 if task_runner is not None:
@@ -576,12 +522,14 @@ def run_arm(args, base, target_pose):
                         send_task_status(base, "error", str(exc))
                     except Exception:
                         pass
+                    motion.hold()
                     task_runner.close()
                     task_runner = None
                     task_command = None
 
             if task_runner is not None:
-                time.sleep(BUSY_DELAY)
+                if not task_runner.motion_sent:
+                    time.sleep(BUSY_DELAY)
                 continue
 
             desired = poller.trans_snapshot()
@@ -602,43 +550,41 @@ def run_arm(args, base, target_pose):
                     trans_speed = desired_speed
                     trans_seq = current_trans_seq
                     print(f"[Trans] {trans_speed:.3f} m/s", flush=True)
-            if uart.getArmActionsBusy():
-                # Wait for the running group; the server keeps the newest
-                # pose, so polling again now would only waste requests.
-                time.sleep(BUSY_DELAY)
-                continue
-            started = time.monotonic()
-            try:
-                pose = fetch_pose(base)
-                if lost:
-                    print("[Info] 服务器已恢复")
-                    lost = False
-            except Exception as exc:
-                elapsed = time.monotonic() - started
-                if not lost:
-                    print(f"[Warning] 服务器不可用 ({elapsed:.1f}s): {exc}")
-                    lost = True
-                time.sleep(RETRY_DELAY)
-                continue
 
-            if pose != last:
-                # Each group is paced by the serial writes inside
-                # setArmActions, so the poll rate only sets the idle cadence.
-                changed = apply_pose(uart, pose, last)
-                last = pose
+            now = time.monotonic()
+            if now >= next_pose_poll:
+                started = now
+                try:
+                    pose = fetch_pose(base)
+                    if lost:
+                        print("[Info] 服务器已恢复")
+                        lost = False
+                    if pose != motion.target:
+                        motion.set_target(pose)
+                        print(f"[Move] {format_pose(pose)}", flush=True)
+                    next_pose_poll = time.monotonic() + delay
+                except Exception as exc:
+                    elapsed = time.monotonic() - started
+                    if not lost:
+                        print(f"[Warning] 服务器不可用 ({elapsed:.1f}s): {exc}")
+                        lost = True
+                    next_pose_poll = time.monotonic() + max(RETRY_DELAY, delay)
+
+            changed = motion.advance(time.monotonic(), uart)
+            if changed:
                 last_change = time.monotonic()
-                # A group already re-asserts every joint; only a single-servo
-                # edit leaves the other joints untouched.
-                pending_resync = len(changed) == 1
+                pending_resync = True
             elif (
                 args.resync > 0
                 and pending_resync
+                and not motion.is_busy()
                 and time.monotonic() - last_change >= args.resync
             ):
-                resync_pose(uart, pose)
+                resync_pose(uart, motion.current_pose())
                 last_change = time.monotonic()
                 pending_resync = False
-            time.sleep(delay)
+            if not changed:
+                time.sleep(MOVE_INTERVAL)
     except Exception as exc:
         reset_on_exit = False
         print(f"[Error] 控制循环异常: {exc}")
