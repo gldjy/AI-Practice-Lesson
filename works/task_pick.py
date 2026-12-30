@@ -83,6 +83,7 @@ class TaskState:
         self.request = "idle"
         self.status = {"state": "idle", "message": "任务未启动", "seq": 0}
         self.detections = []
+        self.frame_size = None
         self.detection_seq = 0
         self.detection_updated = 0.0
 
@@ -94,18 +95,23 @@ class TaskState:
         with self.lock:
             return {**self.status, "command": self.request}
 
-    def publish_detections(self, detections):
+    def publish_detections(self, detections, frame_size=None):
         with self.lock:
             self.detections = detections
+            self.frame_size = frame_size
             self.detection_seq += 1
             self.detection_updated = time.time()
 
     def detection_snapshot(self):
         with self.lock:
+            # The browser and the server can have different wall clocks.
+            age = max(0.0, time.time() - self.detection_updated)
             return {
                 "detections": list(self.detections),
+                "frame_size": self.frame_size,
                 "detection_seq": self.detection_seq,
                 "detection_updated": self.detection_updated,
+                "detection_ttl": max(0.0, DETECTION_MAX_AGE - age),
             }
 
     def set_status(self, state, message):

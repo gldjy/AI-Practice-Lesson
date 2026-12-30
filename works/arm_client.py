@@ -241,6 +241,7 @@ def detection_loop(args, base, stopped):
                 data=jpeg.tobytes(),
                 headers={
                     "Content-Type": "image/jpeg",
+                    "X-Frame-Size": json.dumps([frame.shape[1], frame.shape[0]]),
                     "X-Detections": json.dumps([
                         {
                             "label": item["label"],

@@ -363,6 +363,12 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_error(404)
         return None
 
+    def end_headers(self):
+        # Revalidate the viewer's inline JavaScript while keeping Three.js cached.
+        if self.path == "/arm_model.html":
+            self.send_header("Cache-Control", "no-cache")
+        super().end_headers()
+
     def do_GET(self):
         path = normalized_path(self.path)
         if path == API_PATH:
@@ -409,8 +415,9 @@ class Handler(SimpleHTTPRequestHandler):
             DETECTION_FRAMES.publish(frame)
             try:
                 detections = json.loads(self.headers.get("X-Detections", "[]"))
+                frame_size = json.loads(self.headers.get("X-Frame-Size", "null"))
                 if isinstance(detections, list):
-                    TASK_STATE.publish_detections(detections)
+                    TASK_STATE.publish_detections(detections, frame_size)
             except ValueError:
                 pass
             self.send_json({"ok": True})
